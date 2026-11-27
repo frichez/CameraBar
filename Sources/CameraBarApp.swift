@@ -54,7 +54,6 @@ final class CameraModel: ObservableObject {
         if snapshot.problem != nil { return "exclamationmark.triangle" }
         if !snapshot.activeIncidents.isEmpty { return "record.circle" }
         if Set(paused.keys) == watcher.watch { return "pause.circle" }
-        if !snapshot.homeHold.isEmpty { return "house" }
         if alertsSetUp && !alertsOn { return "video.badge.ellipsis" }
         return "video"
     }
