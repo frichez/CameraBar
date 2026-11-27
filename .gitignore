@@ -1,0 +1,10 @@
+build/
+.DS_Store
+*.bak-*
+*.yuv
+
+# Private: never committed (they live outside this folder anyway)
+notify.json
+iphone-topic.txt
+settings.json
+events/

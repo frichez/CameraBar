@@ -1,0 +1,302 @@
+import AppKit
+import SwiftUI
+
+/// Menu bar app for the ELRO CS74Q cameras through the Pinnacle Dazzle DVC100: live picture, motion detection
+/// per camera, incidents with video, Apple AI pictures, Vision checks and iPhone alerts. 100% Swift
+/// (files: ../events/, ../zones.json, ../notify/notify.json, ~/.config/home-cameras/settings.json).
+@main
+struct CameraBarApp: App {
+    @StateObject private var model = CameraModel()
+
+    var body: some Scene {
+        MenuBarExtra {
+            CameraPanel(model: model)
+        } label: {
+            Image(systemName: model.menuIcon)
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("Cameras", id: "live") {
+            LiveView(model: model, large: true)
+                .frame(minWidth: 720, minHeight: 576)
+                .aspectRatio(720.0 / 576.0, contentMode: .fit)
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+@MainActor
+final class CameraModel: ObservableObject {
+    @Published var snapshot = WatchSnapshot()
+    @Published var image: NSImage?
+    @Published var paused: [Int: Date] = Store.paused
+    @Published var alertsOn = Store.alertsOn
+    @Published var pauseWhenHome = Store.pauseWhenHome
+    @Published var recent: [IncidentRow] = Store.recentIncidents(500)
+    let alertsSetUp = Store.notifyConfig() != nil
+    let zones = Zones.load(Store.zonesFile)  // ignore zones per camera, drawn on the live picture
+    let names: [String: String] = Store.notifyConfig()?.names ?? [:]
+    private let watcher = Watcher()
+
+    init() {
+        watcher.onSnapshot = { [weak self] s in
+            guard let self else { return }
+            self.snapshot = s
+            if let cg = s.frame?.cgImage { self.image = NSImage(cgImage: cg, size: NSSize(width: 720, height: 576)) }
+        }
+        watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(500) }
+        watcher.start()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
+                                               queue: nil) { [watcher] _ in watcher.stop() }
+    }
+
+    var menuIcon: String {
+        if snapshot.problem != nil { return "exclamationmark.triangle" }
+        if !snapshot.activeIncidents.isEmpty { return "record.circle" }
+        if Set(paused.keys) == watcher.watch { return "pause.circle" }
+        if !snapshot.homeHold.isEmpty { return "house" }
+        if alertsSetUp && !alertsOn { return "video.badge.ellipsis" }
+        return "video"
+    }
+
+    func name(_ cam: Int) -> String { names["\(cam)"] ?? "Camera \(cam)" }
+
+    func toggle(_ cam: Int) {
+        let pause = paused[cam] == nil
+        if pause { paused[cam] = Date() } else { paused[cam] = nil }
+        watcher.setPaused([cam], pause)
+    }
+
+    var allPaused: Bool { Set(paused.keys) == watcher.watch }
+
+    func toggleAll() {
+        let pause = !allPaused
+        if pause { for c in watcher.watch where paused[c] == nil { paused[c] = Date() } } else { paused.removeAll() }
+        watcher.setPaused(watcher.watch, pause)
+    }
+
+    func setAlerts(_ on: Bool) {
+        alertsOn = on
+        Store.alertsOn = on
+        Store.log("iPhone alerts \(on ? "on" : "off")")
+    }
+
+    func setPauseWhenHome(_ on: Bool) {
+        pauseWhenHome = on
+        Store.pauseWhenHome = on
+        Store.log("pause while someone is home: \(on ? "on" : "off")")
+        DispatchQueue.global().async { [watcher] in watcher.checkPresence() }
+    }
+
+    /// "Home: Alex", "Nobody home" or why it's unknown.
+    var presenceText: String {
+        if let home = snapshot.home { return home.isEmpty ? "Nobody home" : "Home: " + home.joined(separator: ", ") }
+        return snapshot.presenceProblem.map { "Unknown: \($0)" } ?? "Checking who is home…"
+    }
+
+    func open(_ row: IncidentRow) {
+        NSWorkspace.shared.open(FileManager.default.fileExists(atPath: row.video.path) ? row.video : row.folder)
+    }
+
+    func openEvents() { NSWorkspace.shared.open(Store.events) }
+
+    /// view.sh / record.sh (the C driver dvc100) hold the Dazzle: stop it so CameraBar can take over.
+    func stopOtherCapture() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-x", "dvc100"]
+        try? p.run()
+    }
+
+    func quit() {
+        watcher.stop()
+        NSApp.terminate(nil)
+    }
+}
+
+struct LiveView: View {
+    @ObservedObject var model: CameraModel
+    var large = false
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let img = model.image {
+                Image(nsImage: img).resizable().interpolation(.high).aspectRatio(720.0 / 576.0, contentMode: .fit)
+                    .overlay(GeometryReader { geo in
+                        let s = geo.size.width / 720
+                        ZStack(alignment: .topLeading) {
+                            if model.snapshot.quad && large {  // ignore zones (live window only): darkened, yellow outline
+                                ForEach(model.zones.keys.sorted(), id: \.self) { cam in
+                                    let path = zonePath(cam, scale: s)
+                                    path.fill(Color.black.opacity(0.45))
+                                    path.stroke(Color.yellow, lineWidth: 1)
+                                }
+                            }
+                            ForEach(Array(model.snapshot.boxes.enumerated()), id: \.offset) { _, b in
+                                Rectangle().stroke(Color.red, lineWidth: 2)
+                                    .frame(width: CGFloat(b.w) * s, height: CGFloat(b.h) * s)
+                                    .offset(x: CGFloat(b.x) * s, y: CGFloat(b.y) * s)
+                            }
+                            if model.snapshot.quad {
+                                ForEach([1, 2, 3, 4], id: \.self) { cam in
+                                    let r = tiles[cam]!
+                                    camLabel(cam).font(.system(size: large ? 13 : 9, weight: .semibold))
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3))
+                                        .offset(x: CGFloat(r.x + 4) * s, y: CGFloat(r.y + 4) * s)
+                                }
+                            }
+                        }
+                    })
+            } else {
+                Text(model.snapshot.problem ?? "Starting…").foregroundStyle(.secondary).padding()
+            }
+        }
+    }
+
+    private func zonePath(_ cam: Int, scale s: CGFloat) -> Path {
+        var path = Path()
+        guard let r = tiles[cam] else { return path }
+        for poly in model.zones[cam] ?? [] where poly.count > 2 {
+            path.addLines(poly.map { CGPoint(x: (CGFloat(r.x) + $0.x) * s, y: (CGFloat(r.y) + $0.y) * s) })
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    private func camLabel(_ cam: Int) -> some View {
+        let st = model.snapshot.status[cam] ?? "starting"
+        let color: Color = st == "paused" ? .orange : st == "home" ? .cyan : st == "motion" ? .red
+            : st == "watching" ? .green : .yellow
+        let rec = model.snapshot.activeIncidents.contains(cam) ? " ●" : ""
+        return Text("\(cam) \(model.name(cam)): \(st)\(rec)").foregroundStyle(color)
+    }
+}
+
+struct CameraPanel: View {
+    @ObservedObject var model: CameraModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: model.menuIcon)
+                Text("Home cameras").font(.headline)
+                Spacer()
+                Text(statusText).font(.caption).foregroundStyle(model.snapshot.problem == nil ? Color.secondary : Color.orange)
+            }
+
+            LiveView(model: model)
+                .frame(width: 360, height: 288)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .onTapGesture { openWindow(id: "live"); NSApp.activate() }
+                .help("Click for a larger live view")
+
+            if let p = model.snapshot.problem {
+                HStack {
+                    Text(p).font(.caption).foregroundStyle(.orange)
+                    if p.contains("in use") {
+                        Button("Stop view.sh / record.sh") { model.stopOtherCapture() }.controlSize(.small)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Button(model.allPaused ? "Resume all" : "Pause all") { model.toggleAll() }.buttonStyle(.borderedProminent)
+                ForEach([1, 2, 3, 4], id: \.self) { cam in
+                    let home = model.paused[cam] == nil && model.snapshot.homeHold.contains(cam)
+                    Button { model.toggle(cam) } label: {
+                        Label("\(cam)", systemImage: model.paused[cam] != nil ? "pause.fill" : home ? "house.fill" : "eye")
+                    }
+                    .tint(model.paused[cam] != nil ? .orange : home ? .cyan : .green)
+                    .help("\(model.name(cam)): " + (model.paused[cam] != nil ? "paused - click to resume"
+                          : home ? "paused while someone is home - click to pause it also when nobody is"
+                          : "watching - click to pause"))
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+                Toggle("Alerts", isOn: Binding(get: { model.alertsOn }, set: { model.setAlerts($0) }))
+                    .disabled(!model.alertsSetUp)
+                    .help("iPhone alerts for people, vehicles, cats and dogs")
+            }
+            .controlSize(.small)
+
+            HStack(spacing: 6) {
+                Toggle("Pause while someone is home",
+                       isOn: Binding(get: { model.pauseWhenHome }, set: { model.setPauseWhenHome($0) }))
+                    .help("Uses PresenceBar (the family's iPhones on the Wi-Fi). When it can't tell, the cameras are watched.")
+                Spacer()
+                Text(model.presenceText).font(.caption)
+                    .foregroundStyle(model.snapshot.home == nil ? Color.orange : Color.secondary).lineLimit(1)
+            }
+            .controlSize(.small)
+
+            Divider()
+            HStack {
+                Text("Incidents").font(.subheadline.weight(.semibold))
+                Spacer()
+                if !model.recent.isEmpty {
+                    Text("\(model.recent.count) - scroll for older ones").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            if model.recent.isEmpty {
+                Text("None yet").font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: 4) {
+                ForEach(model.recent) { row in
+                Button { model.open(row) } label: {
+                    HStack {
+                        Text(when(row.start)).monospacedDigit()
+                        Text(camName(row.cameras))
+                        Text(row.recognised).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        Text("\(row.seconds / 60):\(String(format: "%02d", row.seconds % 60))").monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if row.alert { Image(systemName: "bell.fill").foregroundStyle(.secondary) }
+                    }
+                    .font(.caption)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open the incident video")
+                }
+              }
+              .padding(.trailing, 6)
+            }
+            .frame(height: 132)  // about 7 rows; older incidents by scrolling
+
+            Divider()
+            HStack {
+                Button("Events folder") { model.openEvents() }
+                Button("Live window") { openWindow(id: "live"); NSApp.activate() }
+                Spacer()
+                Button("Quit") { model.quit() }
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(width: 384)
+    }
+
+    private var statusText: String {
+        if model.snapshot.problem != nil { return "not watching" }
+        let watching = 4 - Set(model.paused.keys).union(model.snapshot.homeHold).count
+        let home = model.snapshot.homeHold.isEmpty ? "" : " (someone home)"
+        return watching == 4 ? "watching all 4" : watching == 0 ? "all paused" + home : "watching \(watching) of 4" + home
+    }
+
+    /// "13:30" for today, "26/11 15:20" for an earlier day.
+    private func when(_ start: String) -> String {
+        let time = String(start.dropFirst(11).prefix(5))
+        guard start.count >= 10 else { return time }
+        let day = String(start.prefix(10))
+        if day == DateFormatter.day.string(from: Date()) { return time }
+        return "\(day.dropFirst(8).prefix(2))/\(day.dropFirst(5).prefix(2)) \(time)"
+    }
+
+    private func camName(_ field: String) -> String {
+        field.hasPrefix("cam") ? model.name(Int(field.dropFirst(3)) ?? 0) : field
+    }
+}
