@@ -32,6 +32,9 @@ final class DazzleCapture {
     private(set) var signalLocked = false
 
     private var ctx: OpaquePointer?
+    /// One libusb context for the whole app, never closed: on macOS libusb_exit can wait forever after the Dazzle
+    /// was unplugged (seen when the Mac left the Studio Display it was plugged into), and capture never restarted.
+    private static let sharedCtx: OpaquePointer? = { var c: OpaquePointer?; return libusb_init(&c) == 0 ? c : nil }()
     private var handle: OpaquePointer?
     private var transfers: [UnsafeMutablePointer<libusb_transfer>] = []
     private var busy: [Bool] = []
@@ -148,7 +151,8 @@ final class DazzleCapture {
 
     func start() throws {
         stopRequested = false
-        guard libusb_init(&ctx) == 0 else { throw CaptureError.setup("libusb_init") }
+        ctx = Self.sharedCtx
+        guard ctx != nil else { throw CaptureError.setup("libusb_init") }
         handle = libusb_open_device_with_vid_pid(ctx, Self.vid, Self.pid)
         guard handle != nil else { closeAll(); throw CaptureError.notFound }
         let r = libusb_claim_interface(handle, Self.iface)
@@ -239,8 +243,7 @@ final class DazzleCapture {
             libusb_close(h)
         }
         handle = nil
-        if let c = ctx { libusb_exit(c) }
-        ctx = nil
+        ctx = nil  // the shared context stays open (see sharedCtx)
         if DazzleCapture.current === self { DazzleCapture.current = nil }
     }
 

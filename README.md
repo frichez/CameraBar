@@ -1,7 +1,7 @@
 # CameraBar
 
-This repository is the `CameraBar/` folder of a local `~/Projects/home-cameras` project; the paths starting with
-`../` (C driver, ignore zones, alert settings and Cloudflare Worker, `events/`) are in that project, not here.
+CameraBar lives in `~/Projects/CameraBar`; its data and tools are in a separate local `~/Projects/home-cameras` project
+(C driver, ignore zones, alert settings and Cloudflare Worker, `events/`). The paths below starting with `../` mean that project.
 
 Menu bar app for the ELRO CS74Q cameras through the Pinnacle Dazzle DVC100. **100% Swift** (it replaced the
 earlier Python watcher; the C driver `../dvc100.c` remains only for the command-line tools `view.sh` / `record.sh`).

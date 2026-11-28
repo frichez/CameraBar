@@ -3,18 +3,26 @@ import SwiftUI
 
 /// Menu bar app for the ELRO CS74Q cameras through the Pinnacle Dazzle DVC100: live picture, motion detection
 /// per camera, incidents with video, Apple AI pictures, Vision checks and iPhone alerts. 100% Swift
-/// (files: ../events/, ../zones.json, ../notify/notify.json, ~/.config/home-cameras/settings.json).
+/// (files in ~/Projects/home-cameras: events/, zones.json, notify/notify.json; ~/.config/home-cameras/settings.json).
 @main
 struct CameraBarApp: App {
+    @NSApplicationDelegateAdaptor(ReopenDelegate.self) private var delegate
     @StateObject private var model = CameraModel()
 
     var body: some Scene {
         MenuBarExtra {
             CameraPanel(model: model)
         } label: {
-            Image(systemName: model.menuIcon)
+            MenuIcon(model: model)
         }
         .menuBarExtraStyle(.window)
+
+        // The same panel in a normal window, for when the menu bar icon is hidden (behind the notch on the
+        // laptop screen): opening CameraBar again from Finder or Spotlight while it runs shows this window.
+        Window("CameraBar", id: "panel") {
+            CameraPanel(model: model)
+        }
+        .windowResizability(.contentSize)
 
         Window("Cameras", id: "live") {
             LiveView(model: model, large: true)
@@ -22,6 +30,30 @@ struct CameraBarApp: App {
                 .aspectRatio(720.0 / 576.0, contentMode: .fit)
         }
         .windowResizability(.contentSize)
+    }
+}
+
+extension Notification.Name { static let showCameraPanel = Notification.Name("CameraBar.showPanel") }
+
+/// Opening the app again while it runs (Finder, Spotlight, `open`) asks for the panel window.
+final class ReopenDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NotificationCenter.default.post(name: .showCameraPanel, object: nil)
+        return false
+    }
+}
+
+/// The menu bar icon; it is always alive, so it is the view that opens the panel window on request.
+struct MenuIcon: View {
+    @ObservedObject var model: CameraModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(systemName: model.menuIcon)
+            .onReceive(NotificationCenter.default.publisher(for: .showCameraPanel)) { _ in
+                openWindow(id: "panel")
+                NSApp.activate()
+            }
     }
 }
 
@@ -53,7 +85,7 @@ final class CameraModel: ObservableObject {
     }
 
     var menuIcon: String {
-        if snapshot.noPicture { return "video.slash" }
+        if snapshot.noPicture || snapshot.noDazzle { return "video.slash" }
         if snapshot.problem != nil { return "exclamationmark.triangle" }
         if !snapshot.activeIncidents.isEmpty { return "record.circle" }
         if Set(paused.keys) == watcher.watch { return "pause.circle" }
@@ -192,7 +224,7 @@ struct CameraPanel: View {
                 Text(statusText).font(.caption).foregroundStyle(model.snapshot.problem == nil ? Color.secondary : Color.orange)
             }
 
-            if !model.snapshot.noPicture {  // CS74Q off ("CS74Q off" above): nothing to watch or switch, only the incidents
+            if !model.snapshot.noPicture && !model.snapshot.noDazzle {  // CS74Q off or Dazzle unplugged (said above): only the incidents
                 LiveView(model: model)
                     .frame(width: 360, height: 288)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -293,6 +325,7 @@ struct CameraPanel: View {
 
 
     private var statusText: String {
+        if model.snapshot.noDazzle { return "Dazzle unplugged" }
         if model.snapshot.noPicture { return "CS74Q off" }
         if model.snapshot.problem != nil { return "not watching" }
         let watching = 4 - Set(model.paused.keys).union(model.snapshot.homeHold).count

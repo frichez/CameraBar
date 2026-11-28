@@ -15,6 +15,7 @@ struct WatchSnapshot {
     var presenceProblem: String?      // why it's unknown
     var homeHold: Set<Int> = []       // cameras paused because someone is home
     var noPicture = false             // the CS74Q is off (only black frames): nothing to watch
+    var noDazzle = false              // the Dazzle is not plugged in (e.g. laptop away from the Studio Display)
 }
 
 /// The motion watcher (Swift port of the earlier Python watcher): capture -> detection per camera tile -> events (composite,
@@ -181,6 +182,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         do {
             try c.start()
             capture = c
+            snapshot.noDazzle = false
             if attempt > 0 { Store.log("video stream back after \(attempt) attempt(s)") }
             snapshot.running = true
             snapshot.problem = c.signalLocked ? nil : Self.noPictureText
@@ -191,6 +193,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         } catch {
             snapshot.running = false
             snapshot.problem = "\(error)"
+            if case DazzleCapture.CaptureError.notFound = error { snapshot.noDazzle = true }
             publish()
             if attempt == 0 { Store.log("cannot open the Dazzle: \(error) - retrying") }
             retry(attempt: attempt + 1)
