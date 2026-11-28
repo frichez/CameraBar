@@ -23,7 +23,7 @@ earlier Python watcher; the C driver `../dvc100.c` remains only for the command-
   and/or picture via the Cloudflare Worker + text via ntfy (`../notify/notify.json`). Switches (paused cameras, alerts on/off) are kept in
   `~/.config/home-cameras/settings.json`.
 - **Home pause** (`Presence.swift`): while someone is home according to [PresenceBar](https://github.com/frichez/PresenceBar)
-  (`http://127.0.0.1:8787/presence`, read every minute), motion detection is paused on camera 1 (indoors;
+  (`get PresenceBar` through AppLink, read every minute), motion detection is paused on camera 1 (indoors;
   `"home_pause_cameras"` in `settings.json` for others). When PresenceBar can't tell, the cameras are watched.
 - The Mac is kept from idle-sleeping while CameraBar runs; the stream reconnects by itself.
 
@@ -32,12 +32,19 @@ camera and **Pause all**, the iPhone alerts switch, the home-pause switch with w
 open its video). It does not add itself to the login items. Only one program can use the Dazzle: quit CameraBar
 before using `../view.sh` or `../record.sh` (the panel offers to stop them when they hold the Dazzle).
 
-Testing: `open build/CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s;
-`--args -presenceURL http://127.0.0.1:8799/presence` reads presence from a test server instead of PresenceBar.
+Testing: `open build/CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s.
 
-## Alexa (optional)
+## API (AppLink)
 
-When AlexaBridge (`~/Projects/AlexaBridge`) runs, CameraBar speaks on the Echo once per real incident ("Personne
-détectée dans l'allée"), unless iPhone alerts are switched off. It also answers "Alexa, quoi de neuf caméras",
-"caméras en pause" and "caméras reprise" (see `Sources/Voice.swift`, `Sources/AlexaLink.swift`).
-Without AlexaBridge, nothing changes.
+Other apps on this Mac use CameraBar through AppLink (`Sources/AppLink.swift`, `Sources/CameraAPI.swift`):
+distributed notifications, no port and no server. The protocol is described in AlexaBridge's README
+(`~/Projects/AlexaBridge`).
+
+- `get CameraBar`: cameras, paused ones (since when), ones held while someone is home, problems, whether
+  iPhone alerts are on, and today's incidents (start, seconds, camera, recognised, real, alert_sent).
+- `do CameraBar pause` / `resume`, with `{"cameras": [1, 2]}` or for all cameras.
+- event `incident` `{"camera", "found", "time", "alerts_on"}`: once per incident, when a person, vehicle or pet
+  is first recognised.
+
+AlexaBridge uses these for "Alexa, quoi de neuf caméras", "caméras en pause" / "reprise", and to say
+"Personne détectée dans l'allée" (only while iPhone alerts are on). All the voice handling is in AlexaBridge.

@@ -454,9 +454,12 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         inc.found.formUnion(found ?? [])
         let cfg = Store.notifyConfig()
         let relevant = found == nil || !found!.isDisjoint(with: cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"])
-        if let f = found, relevant, Store.alertsOn, !inc.spoken {  // spoken on the Echo via AlexaBridge, once per incident
-            inc.spoken = true
-            Voice.alert(cam: ev.cam, found: f.intersection(cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"]))
+        if let f = found, relevant, !inc.announced {  // AppLink event, once per incident (AlexaBridge may say it)
+            inc.announced = true
+            let body: [String: Any] = ["camera": ev.cam, "time": DateFormatter.isoSeconds.string(from: ev.time),
+                                       "found": f.intersection(cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"]).sorted(),
+                                       "alerts_on": Store.alertsOn]
+            DispatchQueue.main.async { AppLink.send(event: "incident", body) }
         }
         if inc.firstStem == nil { inc.firstStem = stem }
         if relevant && inc.relevantStem == nil { inc.relevantStem = stem }
@@ -548,7 +551,7 @@ final class Incident {
     let cam: Int, region: Rect, start = Date(), dir: URL
     var lastMotion = Date(), end: Date?
     var found = Set<String>(), alerted = false, triggers = 0
-    var spoken = false  // Echo alert (AlexaBridge) already said
+    var announced = false  // "incident" AppLink event already sent
     var firstStem: String?, relevantStem: String?, sentStem: String?  // which trigger's pictures to keep
     let writer: VideoWriter?
     init(cam: Int, region: Rect) {

@@ -79,7 +79,7 @@ final class CameraModel: ObservableObject {
         }
         watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(5000) }
         watcher.start()
-        AlexaLink.onCommand { [weak self] text in self?.answer(text) }  // via AlexaBridge, if it runs
+        startAppLink()  // the API for the other apps (CameraAPI.swift)
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: nil) { [watcher] _ in watcher.stop() }
     }
@@ -102,6 +102,7 @@ final class CameraModel: ObservableObject {
     }
 
     var allPaused: Bool { Set(paused.keys) == watcher.watch }
+    var watched: Set<Int> { watcher.watch }
 
     func toggleAll() {
         let pause = !allPaused
