@@ -136,6 +136,11 @@ final class CameraModel: ObservableObject {
         NSWorkspace.shared.open(FileManager.default.fileExists(atPath: row.video.path) ? row.video : row.folder)
     }
 
+    func delete(_ row: IncidentRow) {
+        Store.deleteIncident(row.folder)
+        recent.removeAll { $0.id == row.id }
+    }
+
     func openEvents() { NSWorkspace.shared.open(Store.events) }
 
     /// view.sh / record.sh (the C driver dvc100) hold the Dazzle: stop it so CameraBar can take over.
@@ -290,6 +295,7 @@ struct CameraPanel: View {
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 4) {
                 ForEach(model.shown) { row in
+                HStack(spacing: 6) {
                 Button { model.open(row) } label: {
                     HStack {
                         Text(when(row.start)).monospacedDigit()
@@ -305,6 +311,12 @@ struct CameraPanel: View {
                 }
                 .buttonStyle(.plain)
                 .help("Open the incident video")
+                Button { model.delete(row) } label: {
+                    Image(systemName: "trash").font(.caption).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Delete this incident (its folder goes to the Trash)")
+                }
                 }
               }
               .padding(.trailing, 6)

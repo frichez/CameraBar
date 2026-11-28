@@ -161,6 +161,29 @@ enum Store {
         return trashed.count
     }
 
+    /// Deletes one incident (the trash button in the list): drops its row from incidents.csv and moves its folder,
+    /// and the day folder once empty, to the Trash. events.csv keeps its trigger rows.
+    static func deleteIncident(_ folder: URL) {
+        let url = events.appendingPathComponent("incidents.csv")
+        lock.lock()
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            let keep = text.split(separator: "\n").filter { line in
+                let f = line.split(separator: ",", omittingEmptySubsequences: false)
+                return !(f.count >= 8 && String(f[7]) == folder.path)
+            }
+            try? (keep.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+        lock.unlock()
+        let fm = FileManager.default
+        guard folder.path.hasPrefix(events.path + "/"), fm.fileExists(atPath: folder.path),
+              (try? fm.trashItem(at: folder, resultingItemURL: nil)) != nil else { return }
+        let day = folder.deletingLastPathComponent()
+        if ((try? fm.contentsOfDirectory(atPath: day.path)) ?? ["?"]).allSatisfy({ $0 == ".DS_Store" }) {
+            try? fm.trashItem(at: day, resultingItemURL: nil)
+        }
+        log("moved incident \(folder.lastPathComponent) to the Trash (deleted from the list)")
+    }
+
     /// Last `n` incidents from incidents.csv (newest first).
     static func recentIncidents(_ n: Int) -> [IncidentRow] {
         guard let s = try? String(contentsOf: events.appendingPathComponent("incidents.csv"), encoding: .utf8)

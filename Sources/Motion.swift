@@ -15,6 +15,10 @@ final class TileDetector {
     private let keep: [UInt8]?  // 1 = watched, 0 = ignore zone, at the detector's half resolution
     private var bg: [Float]?
     private var streak = 0
+    /// After a light change (the camera switching to or from night mode, a lamp): frames left before giving up
+    /// waiting, and calm frames in a row so far. The switch takes several frames, which looked like motion.
+    private var settling = 0, calm = 0
+    static let settleMax = 10 * 25, calmNeeded = 25  // at most 10 s; steady for 1 s
     private(set) var status = "starting"
 
     init(threshold: Float, minArea: Float, framesNeeded: Int, zones: [[CGPoint]], tile: Rect) {
@@ -31,13 +35,26 @@ final class TileDetector {
         let std = (g.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / n).squareRoot()
         if mean > 238 || std < 3 { status = "no picture"; bg = nil; streak = 0; return (false, nil) }
         guard var b = bg else { bg = g; status = "learning"; return (false, nil) }
+        // exposure follow: the camera switching to night mode brightens the whole picture over ~3 s (2 levels a
+        // frame), faster than the background learns. Scaling the background to the picture's brightness cancels a
+        // whole-picture fade; a person or car still differs locally.
+        let bMean = b.reduce(0, +) / n
+        let gain = bMean > 1 ? min(4, max(0.25, mean / bMean)) : 1
         var mask = [UInt8](repeating: 0, count: g.count)
-        for i in 0..<g.count where abs(g[i] - u8(b[i])) > threshold { mask[i] = 1 }
+        for i in 0..<g.count where abs(g[i] - u8(b[i] * gain)) > threshold { mask[i] = 1 }
         mask = Planar.morph(Planar.morph(mask, w2, h2, size: 3, max: false), w2, h2, size: 3, max: true)  // open
         mask = Planar.morph(mask, w2, h2, size: 5, max: true)  // dilate
         if let keep { for i in 0..<mask.count { mask[i] &= keep[i] } }
         let frac = Float(mask.reduce(0) { $0 + Int($1) }) / n
-        if frac > 0.5 { bg = g; streak = 0; return (false, nil) }  // light change / view switch: relearn
+        if frac > 0.5 {  // light change / view switch: relearn, then wait until the picture is steady
+            bg = g; streak = 0; settling = Self.settleMax; calm = 0; status = "light change"; return (false, nil)
+        }
+        if settling > 0 {  // follow the picture frame by frame until it has not changed for calmNeeded frames
+            settling -= 1
+            calm = frac > minArea ? 0 : calm + 1
+            if calm >= Self.calmNeeded { settling = 0 }
+            bg = g; streak = 0; status = "light change"; return (false, nil)
+        }
         let moving = frac > minArea
         let a: Float = moving ? 0.01 : 0.05
         for i in 0..<g.count { b[i] = (1 - a) * b[i] + a * g[i] }

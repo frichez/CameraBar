@@ -431,9 +431,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
         // what is it? AI picture + close-up + 8 frames spread over the event, 4x enlarged
         let picks = Set((0..<Self.visionFrames).map { $0 * (clean.count - 1) / (Self.visionFrames - 1) }).sorted()
-        var visionImages = [aiPic ?? tile.resized(size.0, size.1)] + (person.map { [$0] } ?? [])
+        var visionImages = [aiPic ?? tile.resized(size.0, size.1)]
         visionImages += picks.map { clean[$0].resized(clean[$0].width * 4, clean[$0].height * 4) }
-        var found = Recognition.recognise(visionImages)
+        let before = clean[0].resized(clean[0].width * 4, clean[0].height * 4)  // pre-roll: before the motion
+        var found = Recognition.recognise(visionImages, closeup: person, before: before)
         // shape rule: a walking person far away is too small for Vision, but makes a tall, narrow motion box
         // (2.5-3.3 times taller than wide); birds, leaves and shadows make wide or square ones (0.2-1.1)
         var byShape = false
