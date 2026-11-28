@@ -451,6 +451,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         inc.found.formUnion(found ?? [])
         let cfg = Store.notifyConfig()
         let relevant = found == nil || !found!.isDisjoint(with: cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"])
+        if let f = found, relevant, Store.alertsOn, !inc.spoken {  // spoken on the Echo via AlexaBridge, once per incident
+            inc.spoken = true
+            Voice.alert(cam: ev.cam, found: f.intersection(cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"]))
+        }
         if inc.firstStem == nil { inc.firstStem = stem }
         if relevant && inc.relevantStem == nil { inc.relevantStem = stem }
         guard let cfg, Store.alertsOn, !inc.alerted else { return }  // check failed counts as relevant: better too many than a miss
@@ -541,6 +545,7 @@ final class Incident {
     let cam: Int, region: Rect, start = Date(), dir: URL
     var lastMotion = Date(), end: Date?
     var found = Set<String>(), alerted = false, triggers = 0
+    var spoken = false  // Echo alert (AlexaBridge) already said
     var firstStem: String?, relevantStem: String?, sentStem: String?  // which trigger's pictures to keep
     let writer: VideoWriter?
     init(cam: Int, region: Rect) {

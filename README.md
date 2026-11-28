@@ -34,3 +34,10 @@ before using `../view.sh` or `../record.sh` (the panel offers to stop them when 
 
 Testing: `open build/CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s;
 `--args -presenceURL http://127.0.0.1:8799/presence` reads presence from a test server instead of PresenceBar.
+
+## Alexa (optional)
+
+When AlexaBridge (`~/Projects/AlexaBridge`) runs, CameraBar speaks on the Echo once per real incident ("Personne
+détectée dans l'allée"), unless iPhone alerts are switched off. It also answers "Alexa, quoi de neuf caméras",
+"caméras en pause" and "caméras reprise" (see `Sources/Voice.swift`, `Sources/AlexaLink.swift`).
+Without AlexaBridge, nothing changes.
