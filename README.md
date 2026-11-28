@@ -19,8 +19,8 @@ earlier Python watcher; the C driver `../dvc100.c` remains only for the command-
 - **Incidents** (`VideoWriter.swift`): one per camera, ends after 60 s without motion; `video.mp4` is written live
   as H.265 by Apple's encoder: camera enlarged 2x, line noise removed, temporal noise reduction, light sharpening,
   camera colours (~1 MB a minute).
-- **Alerts** (`Store.swift`): one per incident for a person / vehicle / cat / dog, picture via the Cloudflare Worker,
-  text via ntfy (`../notify/notify.json`). Switches (paused cameras, alerts on/off) are kept in
+- **Alerts** (`Store.swift`): one per incident for a person / vehicle / cat / dog, photo through a Telegram bot
+  and/or picture via the Cloudflare Worker + text via ntfy (`../notify/notify.json`). Switches (paused cameras, alerts on/off) are kept in
   `~/.config/home-cameras/settings.json`.
 - **Home pause** (`Presence.swift`): while someone is home according to [PresenceBar](https://github.com/frichez/PresenceBar)
   (`http://127.0.0.1:8787/presence`, read every minute), motion detection is paused on camera 1 (indoors;

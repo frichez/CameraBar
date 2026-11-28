@@ -14,6 +14,7 @@ struct WatchSnapshot {
     var home: [String]?               // who is home (PresenceBar); nil = unknown
     var presenceProblem: String?      // why it's unknown
     var homeHold: Set<Int> = []       // cameras paused because someone is home
+    var noPicture = false             // the CS74Q is off (only black frames): nothing to watch
 }
 
 /// The motion watcher (Swift port of the earlier Python watcher): capture -> detection per camera tile -> events (composite,
@@ -24,6 +25,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     static let fps = 25, preFrames = 15, postFrames = 25, settleFrames = 3 * 25
     static let preroll = 5 * 25, incidentGap: TimeInterval = 60, incidentMax: TimeInterval = 15 * 60
     static let visionFrames = 8, closeupMaxShare = 0.6
+    /// CS74Q off: the Dazzle keeps sending frames, but pure black (brightness 0-1). A working CS74Q always shows its
+    /// on-screen text and grid, even at night with the outdoor cameras black, so 1 s of frames darker than this = off.
+    static let blackMax: Float = 12, offFrames = 25
+    static let noPictureText = "No picture - is the CS74Q on?"
     let watch: Set<Int> = [1, 2, 3, 4]
 
     var onSnapshot: ((WatchSnapshot) -> Void)?
@@ -49,6 +54,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     private var mode: Bool?            // true = quad view
     private var votes: [Bool] = []
     private var prevThumb: [Float]?
+    private var blackFrames = 0
+    private var pictureOff: Bool?      // nil until the first frames are seen
     private var zones: [Int: [[CGPoint]]] = [:]
     private(set) var paused: [Int: Date] = Store.paused
     private var homeHold: Set<Int> = []          // paused while someone is home (on top of the manual pauses)
@@ -73,7 +80,9 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         Store.log("watching cameras \(watch.sorted()) - events go to \(Store.events.path)")
         Store.log("AI upscaling: \(ai.name)")
         let cfg = Store.notifyConfig()
-        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident")")
+        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident")"
+                  + (cfg.map { c in " via " + ([c.telegram ? "Telegram" : nil, c.topic != nil ? "ntfy" : nil] as [String?])
+                      .compactMap { $0 }.joined(separator: " + ") } ?? ""))
         if !paused.isEmpty {
             Store.log("still paused from before: " + paused.keys.sorted().map {
                 "cam\($0) (since \(DateFormatter.make("dd/MM HH:mm").string(from: paused[$0]!)))" }.joined(separator: ", "))
@@ -91,6 +100,9 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         t.setEventHandler { [weak self] in self?.checkPresence() }
         t.resume()
         presenceTimer = t
+        worker.async { [self] in  // motion-only incidents are kept a day (also after each incident)
+            if Store.purgeNothingIncidents() > 0 { DispatchQueue.main.async { self.onIncidentFinished?() } }
+        }
     }
 
     // MARK: presence (PresenceBar)
@@ -171,7 +183,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             capture = c
             if attempt > 0 { Store.log("video stream back after \(attempt) attempt(s)") }
             snapshot.running = true
-            snapshot.problem = c.signalLocked ? nil : "No video signal (is the CS74Q on?)"
+            snapshot.problem = c.signalLocked ? nil : Self.noPictureText
             pipeline.async { [self] in
                 detectors.removeAll(); ring.removeAll(); votes.removeAll(); prevThumb = nil; mode = nil
             }
@@ -234,6 +246,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
         frameCount += 1
         let gray = frame.gray()
+        if pictureCheck(gray) { return }
         let thumb = ViewCheck.thumb(gray, frame.width, frame.height)
         if ViewCheck.cut(prevThumb, thumb) {
             cuts += 1
@@ -241,7 +254,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             detectors.removeAll(); votes.removeAll(); ring.removeAll()
         }
         prevThumb = thumb
-        if frameCount % 5 == 1 || votes.isEmpty {
+        if blackFrames == 0 && (frameCount % 5 == 1 || votes.isEmpty) {  // a black frame says nothing about the view
             votes.append(ViewCheck.isQuad(gray, frame.width, frame.height))
             if votes.count > 5 { votes.removeFirst() }
             let vote = votes.filter { $0 }.count * 2 > votes.count
@@ -324,6 +337,34 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         incidents[cam] = inc
         Store.log("[\(DateFormatter.hms.string(from: inc.start))] incident started -> \(inc.dir.path)")
         return inc
+    }
+
+    /// Watches for the CS74Q being switched off (pure black frames) and back on. True = no picture: skip this frame.
+    private func pictureCheck(_ gray: [Float]) -> Bool {
+        blackFrames = (gray.max() ?? 0) < Self.blackMax ? blackFrames + 1 : 0
+        if blackFrames >= Self.offFrames {
+            guard pictureOff != true else { return true }
+            pictureOff = true
+            Store.log("no picture (CS74Q off?) - not watching until it's back")
+            closeAllIncidents()
+            active.removeAll(); ring.removeAll(); prerollRing.removeAll()
+            detectors.removeAll(); votes.removeAll(); prevThumb = nil; mode = nil
+            snapshot.noPicture = true
+            snapshot.problem = Self.noPictureText
+            snapshot.frame = nil; snapshot.boxes = []; snapshot.activeIncidents = []
+            publish()
+            return true
+        }
+        if blackFrames > 0 && pictureOff == true { return true }  // still off: the first frame with a picture brings it back
+        if pictureOff != false {
+            if pictureOff == true { Store.log("picture back (CS74Q on) - watching again") }
+            pictureOff = false
+            settle = Self.settleFrames
+            snapshot.noPicture = false
+            if snapshot.problem == Self.noPictureText { snapshot.problem = nil }
+            publish()
+        }
+        return false
     }
 
     private func closeAllIncidents() {
@@ -416,7 +457,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         guard relevant, let jpeg = phoneImage(aiPic ?? tile.resized(size.0, size.1), box: evBox, tile: tile, person: person)
         else { return }
         do {
-            try Notifier.send(cfg, cam: ev.cam, time: ev.time, jpeg: jpeg, found: found)
+            let partial = try Notifier.send(cfg, cam: ev.cam, time: ev.time, jpeg: jpeg, found: found)
+            if !partial.isEmpty { Store.log("alert sent, but one channel failed: \(partial)") }
             inc.alerted = true
             inc.sentStem = stem
             if alertFailed { Store.log("notifications working again") }
@@ -477,6 +519,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         Store.log("incident \(DateFormatter.hms.string(from: inc.start))-\(DateFormatter.hms.string(from: inc.end!)) "
                   + "(\(secs / 60) min \(secs % 60) s, cam\(inc.cam), \(seen), \(inc.triggers) trigger(s), alert "
                   + "\(inc.alerted ? "sent" : "not sent")) -> \(inc.dir.path)/video.mp4")
+        Store.purgeNothingIncidents()
         DispatchQueue.main.async { self.onIncidentFinished?() }
     }
 }

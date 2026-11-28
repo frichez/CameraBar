@@ -32,7 +32,8 @@ final class CameraModel: ObservableObject {
     @Published var paused: [Int: Date] = Store.paused
     @Published var alertsOn = Store.alertsOn
     @Published var pauseWhenHome = Store.pauseWhenHome
-    @Published var recent: [IncidentRow] = Store.recentIncidents(500)
+    @Published var recent: [IncidentRow] = Store.recentIncidents(5000)
+    @Published var showAll = false  // incidents list: real only unless the "Show all" box is ticked
     let alertsSetUp = Store.notifyConfig() != nil
     let zones = Zones.load(Store.zonesFile)  // ignore zones per camera, drawn on the live picture
     let names: [String: String] = Store.notifyConfig()?.names ?? [:]
@@ -44,13 +45,14 @@ final class CameraModel: ObservableObject {
             self.snapshot = s
             if let cg = s.frame?.cgImage { self.image = NSImage(cgImage: cg, size: NSSize(width: 720, height: 576)) }
         }
-        watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(500) }
+        watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(5000) }
         watcher.start()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: nil) { [watcher] _ in watcher.stop() }
     }
 
     var menuIcon: String {
+        if snapshot.noPicture { return "video.slash" }
         if snapshot.problem != nil { return "exclamationmark.triangle" }
         if !snapshot.activeIncidents.isEmpty { return "record.circle" }
         if Set(paused.keys) == watcher.watch { return "pause.circle" }
@@ -92,6 +94,9 @@ final class CameraModel: ObservableObject {
         if let home = snapshot.home { return home.isEmpty ? "Nobody home" : "Home: " + home.joined(separator: ", ") }
         return snapshot.presenceProblem.map { "Unknown: \($0)" } ?? "Checking who is home…"
     }
+
+    /// The incidents the list shows: real ones, or all with the "Show all" box ticked.
+    var shown: [IncidentRow] { showAll ? recent : recent.filter(\.real) }
 
     func open(_ row: IncidentRow) {
         NSWorkspace.shared.open(FileManager.default.fileExists(atPath: row.video.path) ? row.video : row.folder)
@@ -186,65 +191,71 @@ struct CameraPanel: View {
                 Text(statusText).font(.caption).foregroundStyle(model.snapshot.problem == nil ? Color.secondary : Color.orange)
             }
 
-            LiveView(model: model)
-                .frame(width: 360, height: 288)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .onTapGesture { openWindow(id: "live"); NSApp.activate() }
-                .help("Click for a larger live view")
+            if !model.snapshot.noPicture {  // CS74Q off ("CS74Q off" above): nothing to watch or switch, only the incidents
+                LiveView(model: model)
+                    .frame(width: 360, height: 288)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .onTapGesture { openWindow(id: "live"); NSApp.activate() }
+                    .help("Click for a larger live view")
 
-            if let p = model.snapshot.problem {
-                HStack {
-                    Text(p).font(.caption).foregroundStyle(.orange)
-                    if p.contains("in use") {
-                        Button("Stop view.sh / record.sh") { model.stopOtherCapture() }.controlSize(.small)
+                if let p = model.snapshot.problem {
+                    HStack {
+                        Text(p).font(.caption).foregroundStyle(.orange)
+                        if p.contains("in use") {
+                            Button("Stop view.sh / record.sh") { model.stopOtherCapture() }.controlSize(.small)
+                        }
                     }
                 }
-            }
 
-            HStack(spacing: 6) {
-                Button(model.allPaused ? "Resume all" : "Pause all") { model.toggleAll() }.buttonStyle(.borderedProminent)
-                ForEach([1, 2, 3, 4], id: \.self) { cam in
-                    let home = model.paused[cam] == nil && model.snapshot.homeHold.contains(cam)
-                    Button { model.toggle(cam) } label: {
-                        Label("\(cam)", systemImage: model.paused[cam] != nil ? "pause.fill" : home ? "house.fill" : "eye")
+                HStack(spacing: 6) {
+                    Button(model.allPaused ? "Resume all" : "Pause all") { model.toggleAll() }.buttonStyle(.borderedProminent)
+                    ForEach([1, 2, 3, 4], id: \.self) { cam in
+                        let home = model.paused[cam] == nil && model.snapshot.homeHold.contains(cam)
+                        Button { model.toggle(cam) } label: {
+                            Label("\(cam)", systemImage: model.paused[cam] != nil ? "pause.fill" : home ? "house.fill" : "eye")
+                        }
+                        .tint(model.paused[cam] != nil ? .orange : home ? .cyan : .green)
+                        .help("\(model.name(cam)): " + (model.paused[cam] != nil ? "paused - click to resume"
+                              : home ? "paused while someone is home - click to pause it also when nobody is"
+                              : "watching - click to pause"))
                     }
-                    .tint(model.paused[cam] != nil ? .orange : home ? .cyan : .green)
-                    .help("\(model.name(cam)): " + (model.paused[cam] != nil ? "paused - click to resume"
-                          : home ? "paused while someone is home - click to pause it also when nobody is"
-                          : "watching - click to pause"))
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                    Toggle("Alerts", isOn: Binding(get: { model.alertsOn }, set: { model.setAlerts($0) }))
+                        .disabled(!model.alertsSetUp)
+                        .help("iPhone alerts for people, vehicles, cats and dogs")
                 }
-                .buttonStyle(.borderedProminent)
-                Spacer()
-                Toggle("Alerts", isOn: Binding(get: { model.alertsOn }, set: { model.setAlerts($0) }))
-                    .disabled(!model.alertsSetUp)
-                    .help("iPhone alerts for people, vehicles, cats and dogs")
-            }
-            .controlSize(.small)
+                .controlSize(.small)
 
-            HStack(spacing: 6) {
-                Toggle("Pause while someone is home",
-                       isOn: Binding(get: { model.pauseWhenHome }, set: { model.setPauseWhenHome($0) }))
-                    .help("Uses PresenceBar (the family's iPhones on the Wi-Fi). When it can't tell, the cameras are watched.")
-                Spacer()
-                Text(model.presenceText).font(.caption)
-                    .foregroundStyle(model.snapshot.home == nil ? Color.orange : Color.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    Toggle("Pause while someone is home",
+                           isOn: Binding(get: { model.pauseWhenHome }, set: { model.setPauseWhenHome($0) }))
+                        .help("Uses PresenceBar (the family's iPhones on the Wi-Fi). When it can't tell, the cameras are watched.")
+                    Spacer()
+                    Text(model.presenceText).font(.caption)
+                        .foregroundStyle(model.snapshot.home == nil ? Color.orange : Color.secondary).lineLimit(1)
+                }
+                .controlSize(.small)
             }
-            .controlSize(.small)
 
             Divider()
             HStack {
                 Text("Incidents").font(.subheadline.weight(.semibold))
+                Toggle("Show all", isOn: $model.showAll)
+                    .toggleStyle(.checkbox).controlSize(.small)
+                    .help("Unticked: only incidents where a person, vehicle or pet was recognised. Ticked: also motion with nothing recognised (light, leaves, birds…), kept one day.")
                 Spacer()
-                if !model.recent.isEmpty {
-                    Text("\(model.recent.count) - scroll for older ones").font(.caption2).foregroundStyle(.tertiary)
+                if model.shown.count > 7 {
+                    Text("scroll for older").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
-            if model.recent.isEmpty {
-                Text("None yet").font(.caption).foregroundStyle(.secondary)
+            if model.shown.isEmpty {
+                Text(model.showAll ? "None" : "Nothing recognised yet")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 4) {
-                ForEach(model.recent) { row in
+                ForEach(model.shown) { row in
                 Button { model.open(row) } label: {
                     HStack {
                         Text(when(row.start)).monospacedDigit()
@@ -279,7 +290,9 @@ struct CameraPanel: View {
         .frame(width: 384)
     }
 
+
     private var statusText: String {
+        if model.snapshot.noPicture { return "CS74Q off" }
         if model.snapshot.problem != nil { return "not watching" }
         let watching = 4 - Set(model.paused.keys).union(model.snapshot.homeHold).count
         let home = model.snapshot.homeHold.isEmpty ? "" : " (someone home)"
