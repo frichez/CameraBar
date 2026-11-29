@@ -1,7 +1,7 @@
 import AppKit
 
 /// AppLink: a small general-purpose API between the home apps on this Mac (CameraBar, PresenceBar, HeaterBar,
-/// AlexaBridge). Same file in each app; the master copy is ~/Projects/AlexaBridge/Sources/AppLink.swift.
+/// CommandBridge). Same file in each app; the master copy is ~/Projects/CommandBridge/Sources/AppLink.swift.
 /// Distributed notifications only: no ports, no server. Nothing here knows about voice or French.
 ///
 ///   get     ask an app for its state         AppLink.get("PresenceBar")              -> JSON object

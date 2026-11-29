@@ -37,6 +37,18 @@ extension Notification.Name { static let showCameraPanel = Notification.Name("Ca
 
 /// Opening the app again while it runs (Finder, Spotlight, `open`) asks for the panel window.
 final class ReopenDelegate: NSObject, NSApplicationDelegate {
+    private var termSource: DispatchSourceSignal?
+
+    /// pkill / kill (build.sh --run, a shutdown) quit like the Quit button, so a running incident is finished:
+    /// its video closed and its row written. Without this, SIGTERM ended the app on the spot.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        src.setEventHandler { NSApp.terminate(nil) }
+        src.resume()
+        termSource = src
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         NotificationCenter.default.post(name: .showCameraPanel, object: nil)
         return false
@@ -71,15 +83,25 @@ final class CameraModel: ObservableObject {
     let names: [String: String] = Store.notifyConfig()?.names ?? [:]
     private let watcher = Watcher()
 
+    // the Wi-Fi bulb (Lamp.swift), when ~/.config/home-lamp/devices.json exists
+    let lamp = TuyaLamp()
+    @Published var lampOn: Bool?  // nil: not known yet or not reachable
+    @Published var lampProblem: String?
+    @Published var lampAuto = UserDefaults.standard.bool(forKey: "lampAuto")
+    private var lampAutoWanted: Bool?
+    private var lampTimer: Timer?
+
     init() {
         watcher.onSnapshot = { [weak self] s in
             guard let self else { return }
             self.snapshot = s
             if let cg = s.frame?.cgImage { self.image = NSImage(cgImage: cg, size: NSSize(width: 720, height: 576)) }
+            self.applyLampAuto()
         }
         watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(5000) }
         watcher.start()
         startAppLink()  // the API for the other apps (CameraAPI.swift)
+        startLamp()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: nil) { [watcher] _ in watcher.stop() }
     }
@@ -99,6 +121,7 @@ final class CameraModel: ObservableObject {
         let pause = paused[cam] == nil
         if pause { paused[cam] = Date() } else { paused[cam] = nil }
         watcher.setPaused([cam], pause)
+        applyLampAuto()
     }
 
     var allPaused: Bool { Set(paused.keys) == watcher.watch }
@@ -108,6 +131,63 @@ final class CameraModel: ObservableObject {
         let pause = !allPaused
         if pause { for c in watcher.watch where paused[c] == nil { paused[c] = Date() } } else { paused.removeAll() }
         watcher.setPaused(watcher.watch, pause)
+        applyLampAuto()
+    }
+
+    // MARK: lamp
+
+    /// Camera 1 is watching: watched, not paused by hand, not held because someone is home.
+    var cam1Watching: Bool { watcher.watch.contains(1) && paused[1] == nil && !snapshot.homeHold.contains(1) }
+
+    private func startLamp() {
+        guard lamp != nil else { return }
+        setLamp(nil, why: nil)
+        lampTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.setLamp(nil, why: nil) }  // also picks up changes made in Smart Life
+        }
+    }
+
+    /// Reads (on == nil) or switches the lamp; `why` goes to the log.
+    func setLamp(_ on: Bool?, why: String?, done: ((Result<Bool, TuyaLamp.LampError>) -> Void)? = nil) {
+        lamp?.run(on) { result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { done?(result) }
+                switch result {
+                case .success(let state):
+                    self.lampOn = state
+                    self.lampProblem = nil
+                    if let on, let why { Store.log("lamp \(on ? "on" : "off") (\(why))") }
+                case .failure(let e):
+                    self.lampOn = nil
+                    self.lampProblem = "\(e)"
+                    if let on, let why { Store.log("lamp: could not switch it \(on ? "on" : "off") (\(why)): \(e)") }
+                }
+            }
+        }
+    }
+
+    func toggleLamp() { setLamp(!(lampOn ?? false), why: "by hand") }
+
+    func setLampAuto(_ on: Bool) {
+        lampAuto = on
+        UserDefaults.standard.set(on, forKey: "lampAuto")
+        Store.log("lamp auto (on while camera 1 watches): \(on ? "on" : "off")")
+        lampAutoWanted = nil
+        applyLampAuto(now: true)
+    }
+
+    /// Auto: the lamp follows camera 1's watching state, switched only when that state changes (so a click by hand
+    /// holds until the next change). At start-up it only notes the state: a restart leaves the lamp as it is.
+    /// Ticking Auto (`now`) applies it at once. Waits for the first presence check, else it would flash on.
+    func applyLampAuto(now: Bool = false) {
+        guard lamp != nil, lampAuto else { return }
+        if pauseWhenHome && snapshot.home == nil && snapshot.presenceProblem == nil { return }  // still checking
+        let want = cam1Watching
+        if lampAutoWanted == nil && !now { lampAutoWanted = want; return }
+        guard want != lampAutoWanted else { return }
+        lampAutoWanted = want
+        setLamp(want, why: want ? "auto: camera 1 watching" : "auto: camera 1 not watching")
     }
 
     func setAlerts(_ on: Bool) {
@@ -262,7 +342,7 @@ struct CameraPanel: View {
                     Spacer()
                     Toggle("Alerts", isOn: Binding(get: { model.alertsOn }, set: { model.setAlerts($0) }))
                         .disabled(!model.alertsSetUp)
-                        .help("iPhone alerts for people, vehicles, cats and dogs")
+                        .help("iPhone alerts for people and vehicles")
                 }
                 .controlSize(.small)
 
@@ -277,12 +357,30 @@ struct CameraPanel: View {
                 .controlSize(.small)
             }
 
+            // hidden while the lamp isn't found (switched off at the wall, away): back by itself within a minute
+            if model.lamp != nil, model.lampOn != nil {
+                HStack(spacing: 6) {
+                    Button { model.toggleLamp() } label: {
+                        Label("Lamp", systemImage: model.lampOn == true ? "lightbulb.fill" : "lightbulb")
+                            .foregroundStyle(model.lampOn == true ? Color.black : Color.white)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.lampOn == true ? .yellow : .gray)
+                    .help(model.lampOn == true ? "Lamp on - click to switch it off" : "Lamp off - click to switch it on")
+                    Toggle("Auto", isOn: Binding(get: { model.lampAuto }, set: { model.setLampAuto($0) }))
+                        .toggleStyle(.checkbox)
+                        .help("On while camera 1 (\(model.name(1))) is watching - nobody home and not paused - off otherwise. A click on the lamp holds until camera 1 changes.")
+                    Spacer()
+                }
+                .controlSize(.small)
+            }
+
             Divider()
             HStack {
                 Text("Incidents").font(.subheadline.weight(.semibold))
                 Toggle("Show all", isOn: $model.showAll)
                     .toggleStyle(.checkbox).controlSize(.small)
-                    .help("Unticked: only incidents where a person, vehicle or pet was recognised. Ticked: also motion with nothing recognised (light, leaves, birds…), kept one day.")
+                    .help("Unticked: only incidents where a person or vehicle was recognised. Ticked: also motion with nothing recognised (light, leaves, birds, cats…), kept one day.")
                 Spacer()
                 if model.shown.count > 7 {
                     Text("scroll for older").font(.caption2).foregroundStyle(.tertiary)

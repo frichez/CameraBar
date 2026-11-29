@@ -31,6 +31,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     static let blackMax: Float = 12, offFrames = 25
     static let noPictureText = "No picture - is the CS74Q on?"
     let watch: Set<Int> = [1, 2, 3, 4]
+    static let vehicleCameras: Set<Int> = [4]  // the driveway: the only camera a car can reach
 
     var onSnapshot: ((WatchSnapshot) -> Void)?
     var onIncidentFinished: (() -> Void)?
@@ -70,6 +71,12 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
     // worker-queue state
     private let ai = AppleAI()
+    /// Person detector (Yolo.swift); nil when Models/YOLOv3FP16.mlmodel is missing: then Vision's scene labels,
+    /// the dim-person and the shape rules decide, as before 29/11.
+    private lazy var yolo: Yolo? = {
+        do { let y = try Yolo(); Store.log("person detector: YOLOv3"); return y }
+        catch { Store.log("person detector: no YOLOv3 (\(Yolo.modelURL.path)), using Vision's scene labels"); return nil }
+    }()
     private let eventFilter = LineNoiseFilter()
     private var alertFailed = false
 
@@ -81,9 +88,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         Store.log("watching cameras \(watch.sorted()) - events go to \(Store.events.path)")
         Store.log("AI upscaling: \(ai.name)")
         let cfg = Store.notifyConfig()
-        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident")"
-                  + (cfg.map { c in " via " + ([c.telegram ? "Telegram" : nil, c.topic != nil ? "ntfy" : nil] as [String?])
-                      .compactMap { $0 }.joined(separator: " + ") } ?? ""))
+        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident via Telegram")")
         if !paused.isEmpty {
             Store.log("still paused from before: " + paused.keys.sorted().map {
                 "cam\($0) (since \(DateFormatter.make("dd/MM HH:mm").string(from: paused[$0]!)))" }.joined(separator: ", "))
@@ -103,6 +108,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         presenceTimer = t
         worker.async { [self] in  // motion-only incidents are kept a day (also after each incident)
             if Store.purgeNothingIncidents() > 0 { DispatchQueue.main.async { self.onIncidentFinished?() } }
+            _ = yolo  // load (and compile, the first time) the person detector now, not at the first event
         }
     }
 
@@ -434,31 +440,63 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         var visionImages = [aiPic ?? tile.resized(size.0, size.1)]
         visionImages += picks.map { clean[$0].resized(clean[$0].width * 4, clean[$0].height * 4) }
         let before = clean[0].resized(clean[0].width * 4, clean[0].height * 4)  // pre-roll: before the motion
-        var found = Recognition.recognise(visionImages, closeup: person, before: before)
+        let detector = yolo
+        var found = Recognition.recognise(visionImages, closeup: person, before: before, scenePeople: detector == nil)
+        // YOLO: a person inside the motion, on AI-enlarged crops of 3 frames (trigger, +0.5 s, +1 s). Counted per
+        // incident: one frame at 0.6, or two at 0.3, or the whole AI picture at 0.45. Not with light at the lens
+        // (insects at night: 0.4).
+        var byYolo = false, yoloBest: Float = 0
+        if let detector, let b = evBox, found != nil {
+            let picks = [ev.triggerIndex, ev.triggerIndex + 12, ev.triggerIndex + 24].map { min($0, clean.count - 1) }
+            let glare = Self.glare(raw, box: b)
+            let scores = glare ? [] : picks.compactMap {
+                detector.score(clean[$0], box: b, enlarge: { [ai] in ai.upscale($0, to: $1) })?.person }
+            // and the whole AI picture: a dim person can be lost on the enlarged crop; at 0.45 it counts by itself
+            let whole = glare ? 0 : detector.scoreWhole(aiPic ?? tile.resized(size.0, size.1), box: b,
+                                                        tile: (tile.width, tile.height))?.person ?? 0
+            yoloBest = max(scores.max() ?? 0, whole)
+            inc.yoloStrong += scores.filter { $0 >= Yolo.personStrong }.count + (whole >= Yolo.wholeMin ? 1 : 0)
+            inc.yoloHits += scores.filter { $0 >= Yolo.personMin }.count
+            if (inc.yoloStrong >= 1 || inc.yoloHits >= 2), !found!.contains("person") {
+                found!.insert("person"); byYolo = true
+            }
+        }
         // shape rule: a walking person far away is too small for Vision, but makes a tall, narrow motion box
-        // (2.5-3.3 times taller than wide); birds, leaves and shadows make wide or square ones (0.2-1.1)
+        // (2.5-3.3 times taller than wide); birds, leaves and shadows make wide or square ones (0.2-1.1).
+        // Not light at the lens (glare) nor something falling past it in a flash (Flash in Motion.swift).
         var byShape = false
-        if var f = found, !f.contains("person"), let b = evBox, Self.uprightShape(b, tileHeight: tile.height) {
+        if detector == nil, var f = found, !f.contains("person"), let b = evBox, Self.uprightShape(b, tileHeight: tile.height),
+           !Self.glare(raw, box: b), !Flash.passing(clean, box: b, trigger: ev.triggerIndex) {
             f.insert("person"); found = f; byShape = true
         }
+        // lights rule: at night Vision sees no car, only its headlights: two bright round lights side by side, or,
+        // close up, both glaring into one dumbbell-shaped blob, inside the motion, in at least 2 of the event's
+        // frames (Headlights in AppleAI.swift). Only where a car can come: indoors a window or a lamp can look alike.
+        var byLights = false
+        if var f = found, !f.contains("vehicle"), let b = evBox, Self.vehicleCameras.contains(ev.cam),
+           clean.lazy.filter({ Headlights.pair($0, inside: b) || Headlights.merged($0, inside: b) }).prefix(2).count == 2 {
+            f.insert("vehicle"); found = f; byLights = true
+        }
         let seen = found == nil ? "check failed" : (found!.isEmpty ? "nothing recognised"
-            : found!.sorted().map { $0 == "person" && byShape ? "person (shape)" : $0 }.joined(separator: " + "))
+            : found!.sorted().map { $0 == "person" && byShape ? "person (shape)"
+                : $0 == "person" && byYolo ? "person (YOLO)"
+                : $0 == "vehicle" && byLights ? "vehicle (lights)" : $0 }.joined(separator: " + "))
 
         let b = evBox
         Store.csvRow("events.csv", header: ["time", "camera", "box_x", "box_y", "box_w", "box_h", "files", "recognised"],
                      [DateFormatter.isoSeconds.string(from: ev.time), camName, b.map { "\($0.x)" } ?? "",
                       b.map { "\($0.y)" } ?? "", b.map { "\($0.w)" } ?? "", b.map { "\($0.h)" } ?? "",
                       dir.appendingPathComponent(stem).path, seen])
-        Store.log("[\(DateFormatter.hms.string(from: ev.time))] saved \(camName) event (\(seen)) -> \(dir.appendingPathComponent(stem).path)_compare.jpg")
+        Store.log("[\(DateFormatter.hms.string(from: ev.time))] saved \(camName) event (\(seen))\(detector != nil && evBox != nil ? String(format: ", YOLO person %.2f", yoloBest) : "") -> \(dir.appendingPathComponent(stem).path)_compare.jpg")
 
         inc.triggers += 1
         inc.found.formUnion(found ?? [])
         let cfg = Store.notifyConfig()
-        let relevant = found == nil || !found!.isDisjoint(with: cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"])
-        if let f = found, relevant, !inc.announced {  // AppLink event, once per incident (AlexaBridge may say it)
+        let relevant = found == nil || !found!.isDisjoint(with: cfg?.alertOn ?? ["person", "vehicle"])
+        if let f = found, relevant, !inc.announced {  // AppLink event, once per incident (CommandBridge may say it)
             inc.announced = true
             let body: [String: Any] = ["camera": ev.cam, "time": DateFormatter.isoSeconds.string(from: ev.time),
-                                       "found": f.intersection(cfg?.alertOn ?? ["person", "vehicle", "cat", "dog"]).sorted(),
+                                       "found": f.intersection(cfg?.alertOn ?? ["person", "vehicle"]).sorted(),
                                        "alerts_on": Store.alertsOn]
             DispatchQueue.main.async { AppLink.send(event: "incident", body) }
         }
@@ -481,7 +519,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     }
 
     /// One set of pictures per incident (_compare, _ai, _person): the trigger whose picture went to the iPhone,
-    /// else the first one with a person / vehicle / pet, else the first trigger. The others are deleted.
+    /// else the first one with a person / vehicle, else the first trigger. The others are deleted.
     static func keepOnePictureSet(_ dir: URL, keep: String?) {
         guard let keep, let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         for f in files where f.hasPrefix("cam") && f.hasSuffix(".jpg") && !f.hasPrefix(keep + "_") {
@@ -490,6 +528,22 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     }
 
     /// Motion box at least twice as tall as wide and at least 15 % of the picture's height: counted as a person.
+    /// At night, a motion box that is partly white-hot is light on something at the lens (an insect or a web lit by
+    /// the camera's own infrared), not a body: a person at night is grey. White-hot share of the box on 27-28/11:
+    /// people at night 0-0.3 %, the insects on camera 4 that the shape rule took for a person 8-17 %. Two frames of
+    /// the event are enough: its first frames come from before the trigger, when the insect may not be there yet.
+    static func glare(_ frames: [RGBAImage], box b: Rect) -> Bool {
+        let shares = frames.compactMap { f -> Float? in
+            let g = f.gray()
+            guard !g.isEmpty, g.reduce(0, +) / Float(g.count) < Headlights.darkMean else { return nil }
+            let x = max(0, b.x), y = max(0, b.y), w = min(f.width, b.x + b.w) - x, h = min(f.height, b.y + b.h) - y
+            guard w > 2, h > 2 else { return nil }
+            let c = f.crop(Rect(x: x, y: y, w: w, h: h)).gray()
+            return Float(c.filter { $0 >= Headlights.bright }.count) / Float(c.count)
+        }
+        return shares.filter { $0 >= 0.04 }.count >= 2
+    }
+
     static func uprightShape(_ b: Rect, tileHeight: Int) -> Bool {
         b.w > 0 && Double(b.h) >= 2 * Double(b.w) && Double(b.h) >= 0.15 * Double(tileHeight)
     }
@@ -552,6 +606,7 @@ final class Incident {
     let cam: Int, region: Rect, start = Date(), dir: URL
     var lastMotion = Date(), end: Date?
     var found = Set<String>(), alerted = false, triggers = 0
+    var yoloHits = 0, yoloStrong = 0  // frames of this incident where YOLO saw a person at 0.3 / 0.6 (Watcher)
     var announced = false  // "incident" AppLink event already sent
     var firstStem: String?, relevantStem: String?, sentStem: String?  // which trigger's pictures to keep
     let writer: VideoWriter?

@@ -230,3 +230,29 @@ enum Composite {
         return (comp, best, box)
     }
 }
+
+/// Something that crosses the motion box in a flash and leaves it as it was: a water drop or an insect falling past
+/// the lens (29/11 08:09 on camera 3: top to bottom of the picture in 3 frames, 0.12 s). A person stays in the box:
+/// it keeps looking different from before the motion for the whole second after the trigger.
+enum Flash {
+    /// Share of the box's pixels more than 25 grey levels away from the event's first frame, per frame from the trigger.
+    static func changed(_ frames: [RGBAImage], box b: Rect, trigger: Int) -> [Float] {
+        guard let first = frames.first, trigger < frames.count else { return [] }
+        let x = max(0, b.x), y = max(0, b.y), w = min(first.width, b.x + b.w) - x, h = min(first.height, b.y + b.h) - y
+        guard w > 2, h > 2 else { return [] }
+        let r = Rect(x: x, y: y, w: w, h: h), ref = first.crop(r).gray()
+        return frames[trigger...].map { f in
+            let c = f.crop(r).gray()
+            return Float(zip(c, ref).filter { abs($0.0 - $0.1) > 25 }.count) / Float(c.count)
+        }
+    }
+
+    /// At least 5 % of the box changed at its peak, back under a fifth of that within 5 frames (0.2 s) and staying
+    /// there for at least 10 frames. A person walking out of a box takes 7 frames or more (27-28/11).
+    static func passing(_ frames: [RGBAImage], box b: Rect, trigger: Int) -> Bool {
+        let d = changed(frames, box: b, trigger: trigger)
+        guard let peak = d.max(), peak >= 0.05, let p = d.firstIndex(of: peak),
+              let q = d[p...].firstIndex(where: { $0 <= 0.2 * peak }) else { return false }
+        return q - p <= 5 && d.count - q >= 10 && d[q...].allSatisfy { $0 <= 0.2 * peak }
+    }
+}

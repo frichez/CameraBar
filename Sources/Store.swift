@@ -65,13 +65,12 @@ enum Store {
     // MARK: notify.json
 
     struct NotifyConfig {
-        var topic: String?, ntfy: String, worker: String?, uploadKey: String?, priority: Int
         var telegramToken: String?, telegramChat: String?
         var names: [String: String], alertOn: Set<String>
         var telegram: Bool { telegramToken != nil && telegramChat != nil }
     }
 
-    /// nil when neither ntfy (`topic`) nor Telegram (`telegram_token` + `telegram_chat`) is set up.
+    /// nil when Telegram (`telegram_token` + `telegram_chat`) is not set up.
     static func notifyConfig() -> NotifyConfig? {
         guard let d = try? Data(contentsOf: notifyFile),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
@@ -79,13 +78,10 @@ enum Store {
             if let n = j[k] as? NSNumber { return n.stringValue }  // a chat id may be written as a number
             return (j[k] as? String).flatMap { $0.isEmpty ? nil : $0 }
         }
-        let cfg = NotifyConfig(topic: text("topic"), ntfy: text("ntfy") ?? "https://ntfy.sh",
-                               worker: text("worker"), uploadKey: text("upload_key"),
-                               priority: j["priority"] as? Int ?? 4,
-                               telegramToken: text("telegram_token"), telegramChat: text("telegram_chat"),
+        let cfg = NotifyConfig(telegramToken: text("telegram_token"), telegramChat: text("telegram_chat"),
                                names: j["names"] as? [String: String] ?? [:],
-                               alertOn: Set(j["alert_on"] as? [String] ?? ["person", "vehicle", "cat", "dog"]))
-        return cfg.topic != nil || cfg.telegram ? cfg : nil
+                               alertOn: Set(j["alert_on"] as? [String] ?? ["person", "vehicle"]))
+        return cfg.telegram ? cfg : nil
     }
 
     // MARK: watch.log and CSV logs
@@ -201,7 +197,7 @@ struct IncidentRow: Identifiable, Hashable {
     var id: String { folder.path }
     let start: String, seconds: Int, cameras: String, recognised: String, alert: Bool, folder: URL
     var video: URL { folder.appendingPathComponent("video.mp4") }
-    /// A person, vehicle or pet was recognised (or the check failed, which alerts anyway); not just motion.
+    /// A person or vehicle was recognised (or the check failed, which alerts anyway); not just motion.
     var real: Bool { recognised != "nothing recognised" }
 }
 
@@ -227,37 +223,22 @@ extension ISO8601DateFormatter {
     }()
 }
 
-/// iPhone alert, through each channel set up in notify.json:
-///   - Telegram: the picture itself goes to the bot chat (sendPhoto) with the text as caption;
-///   - ntfy: the picture goes to the Cloudflare Worker (random link, deleted after 3 days), then the short text + link
-///     goes through ntfy. If the picture can't be stored, the ntfy alert still goes out as text only.
-/// Throws only when no channel delivered; a channel that failed while another worked is reported in `partial`.
+/// iPhone alert through Telegram: the picture itself goes to the bot chat (sendPhoto) with the text as caption.
+/// (Until 29/11 also through ntfy, with the picture in a Cloudflare Worker.) Throws when it couldn't be sent.
 enum Notifier {
-    static let agent = "dazzle-motion-watch/1.0"  // Cloudflare refuses some default client names (error 1010)
-
-    /// Returns the failures of channels that didn't work while at least one did ("" when all worked).
+    /// Returns "" (kept for the caller: failures of a second channel while one worked).
     @discardableResult
     static func send(_ cfg: Store.NotifyConfig, cam: Int, time: Date, jpeg: Data, found: Set<String>?) throws -> String {
         let name = cfg.names["\(cam)"] ?? "Camera \(cam)"
-        let what = [("person", "Person"), ("vehicle", "Vehicle"), ("cat", "Cat"), ("dog", "Dog")]
+        let what = [("person", "Person"), ("vehicle", "Vehicle")]
             .filter { found?.contains($0.0) ?? false }.map(\.1).joined(separator: " + ")
         let title = "\(what.isEmpty ? "Motion" : what): \(name)"
         let text = "\(name) at \(DateFormatter.hms.string(from: time))"
-        var sent: [String] = [], failed: [String] = []
-        if cfg.telegram {
-            if let e = telegram(cfg, title: title, text: text, jpeg: jpeg,
-                                filename: "cam\(cam)_\(DateFormatter.fileTime.string(from: time)).jpg") {
-                failed.append("Telegram: \(e)")
-            } else { sent.append("Telegram") }
+        if let e = telegram(cfg, title: title, text: text, jpeg: jpeg,
+                            filename: "cam\(cam)_\(DateFormatter.fileTime.string(from: time)).jpg") {
+            throw NSError(domain: "notify", code: 1, userInfo: [NSLocalizedDescriptionKey: "Telegram: \(e)"])
         }
-        if let topic = cfg.topic {
-            do { try ntfy(cfg, topic: topic, cam: cam, time: time, title: title, text: text, jpeg: jpeg); sent.append("ntfy") }
-            catch { failed.append("ntfy: \(error.localizedDescription)") }
-        }
-        if sent.isEmpty {
-            throw NSError(domain: "notify", code: 1, userInfo: [NSLocalizedDescriptionKey: failed.joined(separator: "; ")])
-        }
-        return failed.joined(separator: "; ")
+        return ""
     }
 
     /// Telegram bot: the photo in the chat, title in bold. nil on success.
@@ -286,41 +267,6 @@ enum Notifier {
         // never log the URL: it holds the bot token
         return sync(req, describe: { data in
             (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["description"] as? String })
-    }
-
-    private static func ntfy(_ cfg: Store.NotifyConfig, topic: String, cam: Int, time: Date, title: String,
-                             text: String, jpeg: Data) throws {
-        var msg: [String: Any] = ["topic": topic, "title": title, "message": text,
-                                  "tags": ["rotating_light"], "priority": cfg.priority]
-        var pictureError: String?
-        if let worker = cfg.worker, let key = cfg.uploadKey {
-            var bytes = [UInt8](repeating: 0, count: 24)
-            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-            let id = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-            let url = "\(worker.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/img/\(id).jpg"
-            var req = URLRequest(url: URL(string: url)!, timeoutInterval: 20)
-            req.httpMethod = "PUT"
-            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-            req.setValue(agent, forHTTPHeaderField: "User-Agent")
-            req.httpBody = jpeg
-            if let e = sync(req) { pictureError = e } else {
-                msg["attach"] = url
-                msg["filename"] = "cam\(cam)_\(DateFormatter.fileTime.string(from: time)).jpg"
-                msg["click"] = url
-            }
-        }
-        var req = URLRequest(url: URL(string: cfg.ntfy)!, timeoutInterval: 20)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(agent, forHTTPHeaderField: "User-Agent")
-        req.httpBody = try JSONSerialization.data(withJSONObject: msg)
-        if let e = sync(req) { throw NSError(domain: "ntfy", code: 1, userInfo: [NSLocalizedDescriptionKey: e]) }
-        if let pictureError {
-            throw NSError(domain: "worker", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "sent without picture (\(pictureError))"])
-        }
     }
 
     /// nil on success, else the error text (`describe` can turn an error reply into a readable reason).

@@ -8,3 +8,6 @@ notify.json
 iphone-topic.txt
 settings.json
 events/
+
+# Core ML models (YOLOv3FP16.mlmodel, 124 MB, from developer.apple.com/machine-learning/models)
+Models/
