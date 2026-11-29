@@ -3,11 +3,15 @@ build/
 *.bak-*
 *.yuv
 
-# Private: never committed (they live outside this folder anyway)
-notify.json
-iphone-topic.txt
+# Private: never committed
+notify/notify.json
 settings.json
 events/
+zones.json
+
+# Built C tool (make -C tools)
+tools/dvc100
+tools/lsdesc
 
 # Core ML models (YOLOv3FP16.mlmodel, 124 MB, from developer.apple.com/machine-learning/models)
 Models/

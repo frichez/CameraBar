@@ -2,7 +2,7 @@ import CLibUSB
 import Foundation
 
 /// Pinnacle Dazzle DVC100 capture (USB 2304:021a, Empia EM2820 bridge + Philips SAA7113 decoder) in user space
-/// through libusb. Swift port of ../dvc100.c; the register sequences follow the Linux em28xx and saa7115 drivers.
+/// through libusb. Swift port of tools/dvc100.c; the register sequences follow the Linux em28xx and saa7115 drivers.
 /// Delivers raw interlaced YUYV 4:2:2 frames, 720x576 PAL, 25 fps.
 final class DazzleCapture {
     static let vid: UInt16 = 0x2304, pid: UInt16 = 0x021a

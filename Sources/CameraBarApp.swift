@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Menu bar app for the ELRO CS74Q cameras through the Pinnacle Dazzle DVC100: live picture, motion detection
 /// per camera, incidents with video, Apple AI pictures, Vision checks and iPhone alerts. 100% Swift
-/// (files in ~/Projects/home-cameras: events/, zones.json, notify/notify.json; ~/.config/home-cameras/settings.json).
+/// (files in this folder: events/, zones.json, notify/notify.json; ~/.config/home-cameras/settings.json).
 @main
 struct CameraBarApp: App {
     @NSApplicationDelegateAdaptor(ReopenDelegate.self) private var delegate

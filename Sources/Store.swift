@@ -2,10 +2,13 @@ import Foundation
 import Security
 
 /// Files: events, ignore zones, alert settings, toolbar switches (same formats as the earlier Python watcher).
+/// They live in the CameraBar folder itself (the one holding build/; until 29/11 in ~/Projects/home-cameras).
 enum Store {
     static let project: URL = {
         if let p = UserDefaults.standard.string(forKey: "projectDir") { return URL(fileURLWithPath: p) }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/home-cameras")
+        let here = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()  // build/..
+        if FileManager.default.fileExists(atPath: here.appendingPathComponent("Sources").path) { return here }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/CameraBar")
     }()
     static var events: URL { project.appendingPathComponent("events") }
     static var zonesFile: URL { project.appendingPathComponent("zones.json") }
