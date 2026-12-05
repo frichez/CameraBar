@@ -18,12 +18,20 @@ final class Yolo: @unchecked Sendable {
     static let personMin: Float = 0.3, personStrong: Float = 0.6
     /// A person inside the motion on the whole AI picture (scoreWhole) at this score counts by itself.
     static let wholeMin: Float = 0.45
+    /// Live check between the triggers (Watcher.liveCheck): a person inside the motion at this score, twice.
+    static let liveMin: Float = 0.6
+    /// Live check, driveway: a car inside the motion at this score, twice, where the picture from just before the
+    /// incident has none (under liveVehicleBefore), so the parked car doesn't count when someone walks past it.
+    /// On the 117 camera 4 videos of 27-30/11 only the car arriving on 30/11 08:43 passes (0.88-0.99, at 1.7 s);
+    /// people passing the parked car reach 0.6-0.85 but the car was there before.
+    static let liveVehicleMin: Float = 0.8, liveVehicleBefore: Float = 0.3
     /// COCO classes of the model: 0 person; vehicles 1 bicycle, 2 car, 3 motorbike, 5 bus, 7 truck.
     static let vehicleClasses: Set<Int> = [1, 2, 3, 5, 7]
 
     private let model: MLModel
     private let side: Int
     private let ctx = CIContext()
+    private let lock = NSLock()  // used from two queues (events and the live check)
 
     /// Models/ in the project folder (CameraBar.app is in build/). Compiled once to Caches (a few seconds).
     static var modelURL: URL {
@@ -73,8 +81,30 @@ final class Yolo: @unchecked Sendable {
                                                            Double(b.x + b.w) / tw, Double(b.y + b.h) / th))
     }
 
+    /// The same on pieces of the picture, enlarged about 2x: 200x200 squares on a 3x2 grid of the 346x278 tile, those
+    /// that overlap the motion; a person counts inside the motion only. A person small or washed out in bright light
+    /// is found here when the whole picture misses them (30/11 08:43, two people getting out of a car on camera 4:
+    /// 0.04-0.65 on the whole picture, 0.63-0.87 on the pieces). About 15 ms a piece.
+    func scorePieces(_ frame: RGBAImage, box b: Rect) -> Score? {
+        let piece = min(200, frame.width, frame.height)
+        let xs = Set([0, (frame.width - piece) / 2, frame.width - piece]), ys = Set([0, frame.height - piece])
+        var best: Score?
+        for y in ys.sorted() { for x in xs.sorted() {
+            let p = Rect(x: x, y: y, w: piece, h: piece)
+            let x0 = max(b.x, p.x), y0 = max(b.y, p.y), x1 = min(b.x + b.w, p.x + p.w), y1 = min(b.y + b.h, p.y + p.h)
+            guard x1 > x0, y1 > y0 else { continue }
+            let s = Double(piece)
+            guard let r = detect(frame.crop(p).resized(side, side),
+                                 motion: (Double(x0 - x) / s, Double(y0 - y) / s, Double(x1 - x) / s, Double(y1 - y) / s))
+            else { continue }
+            best = Score(person: max(best?.person ?? 0, r.person), vehicle: max(best?.vehicle ?? 0, r.vehicle))
+        } }
+        return best
+    }
+
     /// `img`: side x side; `motion`: the motion box as fractions of it (x0, y0, x1, y1).
     private func detect(_ img: RGBAImage, motion m: (Double, Double, Double, Double)) -> Score? {
+        lock.lock(); defer { lock.unlock() }
         guard let cg = img.cgImage else { return nil }
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_32BGRA, nil, &pb)

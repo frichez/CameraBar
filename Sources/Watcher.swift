@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
@@ -26,6 +27,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     static let fps = 25, preFrames = 15, postFrames = 25, settleFrames = 3 * 25
     static let preroll = 5 * 25, incidentGap: TimeInterval = 60, incidentMax: TimeInterval = 15 * 60
     static let visionFrames = 8, closeupMaxShare = 0.6
+    static let liveEvery = 12  // frames between two live YOLO checks of a camera (0.5 s)
     /// CS74Q off: the Dazzle keeps sending frames, but pure black (brightness 0-1). A working CS74Q always shows its
     /// on-screen text and grid, even at night with the outdoor cameras black, so 1 s of frames darker than this = off.
     static let blackMax: Float = 12, offFrames = 25
@@ -35,6 +37,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
     var onSnapshot: ((WatchSnapshot) -> Void)?
     var onIncidentFinished: (() -> Void)?
+    /// Cameras paused by hand that watch again because the house emptied (applyPresence).
+    var onAutoResume: ((Set<Int>) -> Void)?
 
     private let pipeline = DispatchQueue(label: "pipeline", qos: .userInitiated)
     private let worker = DispatchQueue(label: "events", qos: .utility)
@@ -63,11 +67,33 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     private var homeHold: Set<Int> = []          // paused while someone is home (on top of the manual pauses)
     private var homeSince = Date()
     private var presenceKnown: Bool?
-    private var presenceTimer: DispatchSourceTimer?
+    private var someoneHome: Bool?  // PresenceBar's last answer (nil: not known yet)
+    private var presenceTimer: DispatchSourceTimer?  // the next read of PresenceBar (presenceQueue)
+    /// Frozen picture: on 3/12 the Dazzle kept giving the same frame (or none) from about 13:50 to 19:26 without any
+    /// USB error, so nothing was watched and an arrival was missed. A live analogue picture always has some noise, so
+    /// two identical frames in a row mean it's stuck. `lastFresh` is when the last new frame came (a black frame,
+    /// CS74Q off, counts as new: that has its own check); the watchdog reconnects after `frozenAfter` seconds.
+    static let frozenAfter: TimeInterval = 15
+    private let freshLock = NSLock()
+    private var lastFresh = Date(), prevSample: [UInt8] = []
+    private var stallTimer: DispatchSourceTimer?
+    /// The "picture" AppLink event (CommandBridge may say it): the cameras had no live picture for `lostAfter`
+    /// seconds (frozen or lost stream, Dazzle error, or the CS74Q off), and again when it is back. `lastLive` is when
+    /// a frame last changed from the one before (not reset by a reconnect, so a Dazzle that freezes again after each
+    /// reconnect still counts as lost). An unplugged Dazzle is not lost: that is the laptop taken away.
+    static let lostAfter: TimeInterval = 120
+    private var lastLive = Date(), lastTick = Date(), noPictureSince: Date?, pictureLost = false
+    private let presenceQueue = DispatchQueue(label: "presence", qos: .utility)
+    private var presenceObservers: [NSObjectProtocol] = []
+    @MainActor private var presenceChangeSoon = false  // one log line per batch of PresenceBar changes
     private var snapshot = WatchSnapshot()
     /// testing: `open CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s
     private let testCam = UserDefaults.standard.integer(forKey: "testEventCamera")
     private var forced = false, startedAt = Date()
+    /// Live YOLO check (see liveCheck): the detector once loaded, whether a check is running, and the cameras where
+    /// it saw a person (with the motion box), to start an event at once.
+    private var liveYolo: Yolo?, liveBusy = Set<Int>(), liveForce: [Int: (box: Rect, found: String)] = [:]
+    private let liveQueue = DispatchQueue(label: "yolo-live", qos: .userInitiated)
 
     // worker-queue state
     private let ai = AppleAI()
@@ -88,7 +114,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         Store.log("watching cameras \(watch.sorted()) - events go to \(Store.events.path)")
         Store.log("AI upscaling: \(ai.name)")
         let cfg = Store.notifyConfig()
-        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident via Telegram")")
+        Store.log("iPhone notifications: \(cfg == nil ? "not set up" : (Store.alertsOn ? "on" : "switched off") + ", one per incident, sent by CommandBridge (Telegram)")")
         if !paused.isEmpty {
             Store.log("still paused from before: " + paused.keys.sorted().map {
                 "cam\($0) (since \(DateFormatter.make("dd/MM HH:mm").string(from: paused[$0]!)))" }.joined(separator: ", "))
@@ -101,21 +127,59 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             ? "on (cameras \(Store.homePauseCameras.sorted()), from PresenceBar)" : "off"))
         startedAt = Date()
         connect(attempt: 0)
-        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        t.schedule(deadline: .now(), repeating: 60)  // PresenceBar itself checks every 5 minutes
-        t.setEventHandler { [weak self] in self?.checkPresence() }
+        let st = DispatchSource.makeTimerSource(queue: .global())
+        st.schedule(deadline: .now() + 5, repeating: 5)
+        st.setEventHandler { [weak self] in self?.checkFrozen() }
+        st.resume()
+        stallTimer = st
+        // Who is home: no polling. PresenceBar sends an AppLink event "change" when someone comes or goes; CameraBar
+        // then reads its state (also at the start, when PresenceBar starts or quits, and once more when the last
+        // reading gets too old, see readPresence).
+        let t = DispatchSource.makeTimerSource(queue: presenceQueue)
+        t.schedule(deadline: .now(), repeating: .never)
+        t.setEventHandler { [weak self] in self?.readPresence() }
         t.resume()
         presenceTimer = t
+        DispatchQueue.main.async { [weak self] in
+            AppLink.onEvent(from: "PresenceBar") { [weak self] _, type, _ in
+                guard type == "change", let self else { return }
+                if !presenceChangeSoon { presenceChangeSoon = true; Store.log("PresenceBar: someone came or left, reading who is home") }
+                checkPresence(after: 1)  // the changes of one check come together
+            }
+            let ws = NSWorkspace.shared.notificationCenter
+            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+                self?.presenceObservers.append(ws.addObserver(forName: name, object: nil, queue: nil) { [weak self] n in
+                    let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    guard app?.localizedName == "PresenceBar" else { return }
+                    Store.log("PresenceBar \(name == NSWorkspace.didLaunchApplicationNotification ? "started" : "quit")")
+                    // started: its first check of the router takes a few seconds
+                    self?.checkPresence(after: name == NSWorkspace.didLaunchApplicationNotification ? 30 : 1)
+                })
+            }
+        }
         worker.async { [self] in  // motion-only incidents are kept a day (also after each incident)
             if Store.purgeNothingIncidents() > 0 { DispatchQueue.main.async { self.onIncidentFinished?() } }
-            _ = yolo  // load (and compile, the first time) the person detector now, not at the first event
+            let y = yolo  // load (and compile, the first time) the person detector now, not at the first event
+            pipeline.async { self.liveYolo = y }
         }
     }
 
     // MARK: presence (PresenceBar)
 
-    func checkPresence() {
+    /// Reads who is home from PresenceBar `after` seconds (replacing any read already planned).
+    func checkPresence(after seconds: TimeInterval = 0) {
+        presenceQueue.async { [self] in presenceTimer?.schedule(deadline: .now() + seconds, repeating: .never) }
+    }
+
+    /// On presenceQueue. Plans the next read for when this one gets too old to be trusted (Presence.maxAge): PresenceBar
+    /// sends nothing when it can no longer read the router or is paused. While it can't tell, every 5 minutes (its own
+    /// check); while it isn't running, none (its start is noticed).
+    private func readPresence() {
         let (reading, reason) = Presence.read()
+        DispatchQueue.main.async { self.presenceChangeSoon = false }
+        let next: TimeInterval? = reading.map { max(60, Presence.maxAge + 5 - Date().timeIntervalSince($0.checkedAt)) }
+            ?? (reason == "PresenceBar not running" ? nil : 300)
+        presenceTimer?.schedule(deadline: next.map { .now() + $0 } ?? .distantFuture, repeating: .never)
         pipeline.async { [self] in applyPresence(reading, reason) }
     }
 
@@ -124,6 +188,25 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             if let reason { Store.log("who is home: unknown (\(reason)) - watching as if nobody were home") }
             else if presenceKnown == false { Store.log("who is home: PresenceBar answers again") }
             presenceKnown = reading != nil
+        }
+        // the house just emptied: a camera that pauses while someone is home must watch now, even if it was paused by
+        // hand (29/11: "pause all" at 23:08, the others resumed but the living room stayed paused the next day while
+        // nobody was home)
+        if let r = reading {
+            if Store.pauseWhenHome, someoneHome == true, !r.someoneHome {
+                let manual = Store.homePauseCameras.intersection(paused.keys)
+                for c in manual.sorted() {
+                    let secs = Int(Date().timeIntervalSince(paused.removeValue(forKey: c)!))
+                    detectors[c] = nil
+                    camSettle[c] = Self.settleFrames
+                    Store.log("nobody home: cam\(c) paused by hand \(secs / 3600) h \(secs % 3600 / 60) min ago, watching again")
+                }
+                if !manual.isEmpty {
+                    Store.paused = paused
+                    DispatchQueue.main.async { self.onAutoResume?(manual) }  // the panel's switches
+                }
+            }
+            someoneHome = r.someoneHome
         }
         let want: Set<Int> = Store.pauseWhenHome && reading?.someoneHome == true
             ? Store.homePauseCameras.intersection(watch) : []
@@ -156,8 +239,12 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     func stop() {
         guard !stopping else { return }  // Quit and the app's shutdown both call this
         stopping = true
+        stallTimer?.cancel()
+        stallTimer = nil
         presenceTimer?.cancel()
         presenceTimer = nil
+        presenceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        presenceObservers = []
         capture?.stop()
         capture = nil
         pipeline.sync {
@@ -186,6 +273,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             self.retry(attempt: 1)
         }
         do {
+            freshLock.lock(); lastFresh = Date(); prevSample = []; freshLock.unlock()
             try c.start()
             capture = c
             snapshot.noDazzle = false
@@ -237,7 +325,54 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
     // MARK: pipeline
 
+    /// Every 5 s: no new frame for `frozenAfter` seconds = the picture is stuck: reconnect the Dazzle.
+    private func checkFrozen() {
+        checkPictureLost()
+        freshLock.lock(); let since = Date().timeIntervalSince(lastFresh); freshLock.unlock()
+        guard since >= Self.frozenAfter, !stopping, let c = capture else { return }
+        Store.log("picture frozen for \(Int(since)) s (no new frame from the Dazzle, no error) - reconnecting")
+        capture = nil
+        c.stop()
+        pipeline.async { self.closeAllIncidents(); self.prerollRing.removeAll() }
+        snapshot.running = false
+        snapshot.problem = "Picture frozen - reconnecting"
+        publish()
+        connect(attempt: 1)
+    }
+
+    /// Every 5 s, from the watchdog timer: sends the "picture" event when the picture has been gone for `lostAfter`
+    /// seconds, and when it is back after that.
+    private func checkPictureLost() {
+        let now = Date()
+        freshLock.lock()
+        // The Mac slept (the timer missed its ticks) or the Dazzle is unplugged: start counting afresh.
+        if now.timeIntervalSince(lastTick) > 30 || snapshot.noDazzle || stopping { lastLive = now }
+        let stale = now.timeIntervalSince(lastLive)
+        freshLock.unlock()
+        lastTick = now
+        noPictureSince = snapshot.noPicture && !snapshot.noDazzle ? noPictureSince ?? now : nil
+        let off = noPictureSince.map { now.timeIntervalSince($0) } ?? 0
+        let lost = stale >= Self.lostAfter || off >= Self.lostAfter
+        guard lost != pictureLost else { return }
+        if !lost && (stale > 15 || snapshot.noPicture || snapshot.noDazzle) { return }  // back only once it really is
+        pictureLost = lost
+        let why = off >= Self.lostAfter ? "no_picture" : "frozen"
+        Store.log(lost ? "picture lost for \(Int(max(stale, off))) s (\(why == "no_picture" ? "CS74Q off" : "frozen or no video")) - telling the other apps"
+                       : "picture back - telling the other apps")
+        let body: [String: Any] = lost ? ["ok": false, "why": why, "seconds": Int(max(stale, off))] : ["ok": true]
+        DispatchQueue.main.async { AppLink.send(event: "picture", body) }
+    }
+
     private func received(_ buf: UnsafeBufferPointer<UInt8>) {
+        // frozen-picture check: every 61st byte (about 13,600 of them) against the previous frame
+        var sample = [UInt8](), maxY: UInt8 = 0
+        sample.reserveCapacity(buf.count / 61 + 1)
+        for i in stride(from: 0, to: buf.count, by: 61) { sample.append(buf[i]); if i % 2 == 0 { maxY = max(maxY, buf[i]) } }
+        freshLock.lock()
+        if sample != prevSample || maxY < 30 { lastFresh = Date() }
+        if (!prevSample.isEmpty && sample != prevSample) || maxY < 30 { lastLive = Date() }
+        prevSample = sample
+        freshLock.unlock()
         busyLock.lock()
         if pipelineBusy { busyLock.unlock(); return }  // still working on the previous frame: drop this one
         pipelineBusy = true
@@ -300,13 +435,16 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
                 }
                 if let box { boxes.append(box.offset(r.x, r.y)) }
                 if hit { incidents[cam]?.lastMotion = Date() }
-                if hit, Date().timeIntervalSince(lastEvent[cam] ?? .distantPast) > cooldown {
+                if let inc = incidents[cam], let box { liveCheck(cam, inc, frame.crop(r), box: box) }
+                let live = liveForce.removeValue(forKey: cam), liveBox = live?.box
+                if (hit && Date().timeIntervalSince(lastEvent[cam] ?? .distantPast) > cooldown) || liveBox != nil {
                     lastEvent[cam] = Date()
                     let inc = incidents[cam] ?? startIncident(cam, r)
-                    let ev = Event(cam: cam, region: r, box: box, pre: ring.map { $0.crop(r) }, cutCount: cuts,
+                    let ev = Event(cam: cam, region: r, box: liveBox ?? box, pre: ring.map { $0.crop(r) }, cutCount: cuts,
                                    incident: inc)
+                    ev.liveFound = live?.found
                     active.append(ev)
-                    Store.log("[\(DateFormatter.hms.string(from: ev.time))] motion on cam\(cam)")
+                    Store.log("[\(DateFormatter.hms.string(from: ev.time))] \(live.map { "\($0.found) seen live" } ?? "motion") on cam\(cam)")
                 }
             }
         }
@@ -340,8 +478,45 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
     }
 
+    /// Live YOLO check, between the triggers: a trigger comes at most every 10 s and looks at 1 s of video, so a
+    /// person who is hidden or half out of the picture at those moments is missed (29/11 13:48: someone walking to the
+    /// house and back to the car on camera 4 for 15 s, at 0.9-0.99 between the triggers, under 0.35 at them).
+    /// While an incident runs and the camera sees motion, every half second YOLO looks at the whole live picture and
+    /// at enlarged pieces of it (Yolo.scorePieces); a person inside the motion at `Yolo.liveMin` twice in the
+    /// incident starts an event at once (counted as a person). On the driveway it also looks for a car arriving:
+    /// inside the motion now (`Yolo.liveVehicleMin`) and not in the picture from just before the incident (30/11
+    /// 08:43: a car parking and two people getting out, in bright light, recognised by nothing else). About 15 ms a
+    /// look, up to 6 pieces; not with light at the lens (insects at night).
+    private func liveCheck(_ cam: Int, _ inc: Incident, _ img: RGBAImage, box: Rect) {
+        guard let detector = liveYolo, !liveBusy.contains(cam), inc.liveFound == nil, !inc.alerted,
+              frameCount % Self.liveEvery == 0 else { return }
+        liveBusy.insert(cam)
+        let carCam = Self.vehicleCameras.contains(cam), before = inc.before
+        liveQueue.async { [self] in
+            var person: Float = 0, car = false
+            if !Self.glare([img, img], box: box) {
+                let whole = detector.scoreWhole(img, box: box, tile: (img.width, img.height))
+                // the whole picture, and enlarged pieces of it (a small or washed-out person: Yolo.scorePieces)
+                person = max(whole?.person ?? 0, detector.scorePieces(img, box: box)?.person ?? 0)
+                if carCam, let v = whole?.vehicle, v >= Yolo.liveVehicleMin, let before {
+                    car = (detector.scoreWhole(before, box: box, tile: (img.width, img.height))?.vehicle ?? 1)
+                        < Yolo.liveVehicleBefore
+                }
+            }
+            pipeline.async { [self] in
+                liveBusy.remove(cam)
+                guard incidents[cam] === inc, inc.liveFound == nil else { return }
+                if person >= Yolo.liveMin { inc.liveHits += 1 }
+                if car { inc.liveVehicleHits += 1 }
+                let found = inc.liveHits >= 2 ? "person" : inc.liveVehicleHits >= 2 ? "vehicle" : nil
+                if let found { inc.liveFound = found; liveForce[cam] = (box, found) }
+            }
+        }
+    }
+
     private func startIncident(_ cam: Int, _ r: Rect) -> Incident {
         let inc = Incident(cam: cam, region: r)
+        inc.before = ring.first?.crop(r)  // 0.6 s before the motion (the live vehicle check)
         inc.writer?.appendYUYV(prerollRing, region: r)
         incidents[cam] = inc
         Store.log("[\(DateFormatter.hms.string(from: inc.start))] incident started -> \(inc.dir.path)")
@@ -461,6 +636,12 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
                 found!.insert("person"); byYolo = true
             }
         }
+        // live YOLO check (liveCheck): this event was started because YOLO saw a person on the live picture
+        var byLive = false, byLiveCar = false
+        if ev.liveFound == "person", !(found?.contains("person") ?? false) { found = (found ?? []).union(["person"]); byLive = true }
+        if ev.liveFound == "vehicle", !(found?.contains("vehicle") ?? false) {
+            found = (found ?? []).union(["vehicle"]); byLiveCar = true
+        }
         // shape rule: a walking person far away is too small for Vision, but makes a tall, narrow motion box
         // (2.5-3.3 times taller than wide); birds, leaves and shadows make wide or square ones (0.2-1.1).
         // Not light at the lens (glare) nor something falling past it in a flash (Flash in Motion.swift).
@@ -471,14 +652,18 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
         // lights rule: at night Vision sees no car, only its headlights: two bright round lights side by side, or,
         // close up, both glaring into one dumbbell-shaped blob, inside the motion, in at least 2 of the event's
-        // frames (Headlights in AppleAI.swift). Only where a car can come: indoors a window or a lamp can look alike.
+        // frames, or one headlight driving across the motion (Headlights in AppleAI.swift). Only where a car can
+        // come: indoors a window or a lamp can look alike.
         var byLights = false
         if var f = found, !f.contains("vehicle"), let b = evBox, Self.vehicleCameras.contains(ev.cam),
-           clean.lazy.filter({ Headlights.pair($0, inside: b) || Headlights.merged($0, inside: b) }).prefix(2).count == 2 {
+           clean.lazy.filter({ Headlights.pair($0, inside: b) || Headlights.merged($0, inside: b) }).prefix(2).count == 2
+            || Headlights.travelling(clean, inside: b) {
             f.insert("vehicle"); found = f; byLights = true
         }
         let seen = found == nil ? "check failed" : (found!.isEmpty ? "nothing recognised"
             : found!.sorted().map { $0 == "person" && byShape ? "person (shape)"
+                : $0 == "person" && byLive ? "person (YOLO live)"
+                : $0 == "vehicle" && byLiveCar ? "vehicle (YOLO live)"
                 : $0 == "person" && byYolo ? "person (YOLO)"
                 : $0 == "vehicle" && byLights ? "vehicle (lights)" : $0 }.joined(separator: " + "))
 
@@ -506,7 +691,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         guard relevant, let jpeg = phoneImage(aiPic ?? tile.resized(size.0, size.1), box: evBox, tile: tile, person: person)
         else { return }
         do {
-            let partial = try Notifier.send(cfg, cam: ev.cam, time: ev.time, jpeg: jpeg, found: found)
+            let partial = try Notifier.send(cfg, cam: ev.cam, time: ev.time, jpeg: jpeg, found: found,
+                                          incident: Store.incidentID(inc.dir))
             if !partial.isEmpty { Store.log("alert sent, but one channel failed: \(partial)") }
             inc.alerted = true
             inc.sentStem = stem
@@ -594,6 +780,7 @@ final class Event {
     let incident: Incident
     var frames: [RGBAImage]
     var remaining = Watcher.postFrames
+    var liveFound: String?  // started by the live YOLO check (Watcher.liveCheck): "person" or "vehicle"
     init(cam: Int, region: Rect, box: Rect?, pre: [RGBAImage], cutCount: Int, incident: Incident) {
         self.cam = cam; self.region = region; self.box = box; self.cutCount = cutCount; self.incident = incident
         frames = pre; triggerIndex = pre.count
@@ -607,6 +794,9 @@ final class Incident {
     var lastMotion = Date(), end: Date?
     var found = Set<String>(), alerted = false, triggers = 0
     var yoloHits = 0, yoloStrong = 0  // frames of this incident where YOLO saw a person at 0.3 / 0.6 (Watcher)
+    var liveHits = 0, liveVehicleHits = 0  // live YOLO checks with a person / an arriving car (pipeline queue)
+    var liveFound: String?  // what the live check found ("person", "vehicle")
+    var before: RGBAImage?  // the camera's picture just before the incident (live vehicle check)
     var announced = false  // "incident" AppLink event already sent
     var firstStem: String?, relevantStem: String?, sentStem: String?  // which trigger's pictures to keep
     let writer: VideoWriter?

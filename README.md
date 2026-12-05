@@ -1,7 +1,8 @@
 # CameraBar
 
 CameraBar watches the four home cameras from the Mac's menu bar. When something moves, it films it. When the
-moving thing is a **person or a vehicle**, it sends the picture to your phone through Telegram.
+moving thing is a **person or a vehicle**, it has the picture sent to your phone through Telegram, by
+CommandBridge.
 
 It works with an **ELRO CS74Q** quad camera box and a **Pinnacle Dazzle DVC100** USB video grabber, without
 any Pinnacle software or driver to install.
@@ -14,9 +15,9 @@ any Pinnacle software or driver to install.
 - **For people detection** (recommended): Apple's YOLOv3 model. Download `YOLOv3FP16.mlmodel` (124 MB) from
   [developer.apple.com/machine-learning/models](https://developer.apple.com/machine-learning/models/) and put it in
   `Models/`. Without it CameraBar still works, but it mistakes more things for people.
-- **For phone alerts:** a Telegram bot (see [Phone alerts](#phone-alerts)).
-- Optional companions on the same Mac: [PresenceBar](https://github.com/frichez/PresenceBar) (pause indoors while
-  someone is home) and CommandBridge (Telegram commands, Alexa).
+- **For phone alerts:** CommandBridge running on the same Mac, with its Telegram bot set up (see
+  [Phone alerts](#phone-alerts)).
+- Optional: [PresenceBar](https://github.com/frichez/PresenceBar) (pause indoors while someone is home).
 
 ## Start and stop
 
@@ -27,8 +28,9 @@ any Pinnacle software or driver to install.
 After that, open `build/CameraBar.app`. CameraBar doesn't start by itself at login. Quit it with **Quit** in its
 panel. A running incident is finished properly first.
 
-While CameraBar runs, the Mac doesn't go to sleep on its own. If the camera picture drops out, it reconnects by
-itself.
+While CameraBar runs, the Mac doesn't go to sleep on its own. If the camera picture drops out or freezes, it
+reconnects by itself. If the picture is still gone after 2 minutes, the Echo says so through CommandBridge, and
+says again when it is back.
 
 ## The panel
 
@@ -67,9 +69,12 @@ For each incident CameraBar keeps:
 
 ### What counts as a person or a vehicle
 
-- **People:** CameraBar looks for a person *where the motion is*. Something that only looks like a person
-  elsewhere in the picture (an armchair, a coat) doesn't count.
-- **Vehicles:** by day, a car where the motion is. At night, only on the driveway camera, a pair of headlights.
+- **People:** CameraBar looks for a person *where the motion is*, at each motion and also every half second
+  in between, so someone who walks through quickly or is hidden for a moment is still caught. It also looks at
+  enlarged parts of the picture, for someone small or washed out in bright light. Something that only looks like
+  a person elsewhere in the picture (an armchair, a coat) doesn't count.
+- **Vehicles:** by day, a car where the motion is, also a car driving in between two motions (not the parked
+  one). At night, only on the driveway camera, a pair of headlights, or one headlight driving in.
 - **Not counted:** the car already parked in the driveway; cars passing on the street; insects, spiders or water
   drops on the lens at night; lamps switching on or off; birds, leaves, shadows and light changes. Pets aren't
   looked for.
@@ -77,7 +82,8 @@ For each incident CameraBar keeps:
 **Limits to know:**
 
 - The outdoor cameras' infrared lights don't work, so at night the garden and terrace are mostly black.
-- A person very far away or in the dark may be missed.
+- A person very far away, or in the dark where the picture is almost black, may be missed. The alert picture of
+  someone seen in the dark is mostly black; the video shows a faint shape at best.
 - A car that stops on the street without coming in doesn't alert.
 
 ### Clean-up
@@ -88,18 +94,22 @@ person or vehicle are kept until you delete them.
 ## Phone alerts
 
 When a person or vehicle is seen, you get **one Telegram message per incident**, for example "Person: Driveway",
-with the time and the picture. Alerts only come while CameraBar runs and the Mac is awake.
+with the time and the picture. Under it, two buttons:
 
-To set it up once:
+- **Video**: the incident's video comes as an answer to the alert. If the incident is still being filmed, it comes
+  when the incident ends (60 s after the last motion).
+- **False alarm**: CameraBar keeps the incident as a false alarm, to tune the detection later (the panel's list
+  shows "· false alarm"). The button then reads "False alarm (tap to undo)".
 
-1. In Telegram, talk to **@BotFather**, send `/newbot` and pick a name.
-2. In a terminal, run `notify/telegram-setup.sh`. Paste the bot's token when asked (it isn't shown), then send
-   your bot a message.
-3. Test it: `notify/test.sh 30` sends a test alert in 30 seconds, which gives you time to lock your phone.
+CameraBar decides when to alert; **CommandBridge** sends the message, so alerts
+only come while both run and the Mac is awake. If CommandBridge isn't running, CameraBar logs it and tries again
+at the next motion of the same incident.
 
-The camera names used in alerts are in `notify/notify.json` (`names`). Keep that file private: it holds the bot
-token. To stop the alerts for good, remove the two `telegram_` lines from it. To stop them for a while, use the
-**iPhone alerts** switch.
+The Telegram bot is set up in CommandBridge (its `telegram-setup.sh`), which also has a test:
+`CommandBridge test-alert 30` sends the live picture as an alert in 30 seconds.
+
+Use the **iPhone alerts** switch to stop the alerts for a while. The camera names used in alerts are in
+`notify/notify.json` (`names`), and `alert_on` sets what alerts (`["person", "vehicle"]`).
 
 ## Commands from Telegram
 
@@ -110,7 +120,8 @@ field to see them:
 |---|---|
 | `/photo` | a picture of the 4 cameras now |
 | `/photo 2` | camera 2 only, larger |
-| `/status` | cameras, who is home, temperatures |
+| `/status` | cameras, today's incidents, who is home, temperatures |
+| `/video` | the video of the latest incident with a person or vehicle |
 | `/pause 1`, `/resume 1` | pause or resume a camera (all of them without a number) |
 | `/lamp on`, `/lamp off` | switch the lamp |
 | `/home`, `/heat` | who is home, the heating |
@@ -119,12 +130,15 @@ Only your own chat is answered.
 
 ## While you're home
 
-With **Pause while someone is home** on (the default), CameraBar asks PresenceBar every minute whether anyone's
-phone is on the home Wi-Fi. While someone is home, the **living-room camera (1)** is paused. The outdoor cameras
+With **Pause while someone is home** on (the default), CameraBar uses PresenceBar to know whether anyone's phone
+is on the home Wi-Fi. PresenceBar tells CameraBar as soon as someone comes or leaves, so CameraBar doesn't keep
+asking. While someone is home, the **living-room camera (1)** is paused. The outdoor cameras
 keep watching.
 
+- When the last person leaves, the living-room camera watches again even if it was paused by hand (for example
+  by **Pause all** the evening before). A pause made while nobody is home holds until you resume it.
 - If PresenceBar isn't running or can't tell, all cameras are watched.
-- PresenceBar checks every 5 minutes, so watching resumes up to 5 minutes after the last person leaves.
+- PresenceBar checks the Wi-Fi every 5 minutes, so watching resumes up to 5 minutes after the last person leaves.
 - Someone arriving is usually filmed before their phone joins the Wi-Fi.
 
 To pause other cameras too, add for example `"home_pause_cameras": [1, 3]` to
@@ -143,8 +157,8 @@ home network.
 
 ## Ignore zones
 
-Motion inside an ignore zone never starts an incident. The driveway camera has one over the road, so passing cars
-are ignored. The zones are in `zones.json`, as lists of `[x, y]` points in pixels of one camera's picture
+Motion inside an ignore zone never starts an incident. The driveway camera has one over the road and the corner
+across it, so passing cars and their headlights at night are ignored. The zones are in `zones.json`, as lists of `[x, y]` points in pixels of one camera's picture
 (346×278). The large live window shows them darkened, with a yellow outline.
 
 ## Command-line tools
@@ -165,9 +179,9 @@ If one of these is still holding the Dazzle, CameraBar's panel offers to stop it
 
 | Where | What | In git |
 |---|---|---|
-| `events/` | one folder per incident (video and pictures), the lists `incidents.csv` and `events.csv`, and the log `watch.log` | no |
+| `events/` | one folder per incident (video and pictures), the lists `incidents.csv`, `events.csv` and `false-alarms.csv`, and the log `watch.log` | no |
 | `zones.json` | ignore zones | no |
-| `notify/notify.json` | Telegram bot token, camera names | no |
+| `notify/notify.json` | camera names, what alerts | no |
 | `Models/` | the YOLO model | no |
 | `~/.config/home-cameras/settings.json` | panel switches (paused cameras, alerts, home pause) | no |
 | `~/.config/home-lamp/` | the lamp's key | no |

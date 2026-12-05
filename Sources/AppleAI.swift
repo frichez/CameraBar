@@ -200,6 +200,40 @@ enum Headlights {
     /// Lights smaller than this (pixels of the 346x278 tile) are a car far away, on the street past the driveway
     /// (3x3 px on 28/11 23:28); a car coming in has lights of 28 px and more.
     static let minPairLight = 20
+    /// The lights' distance, at least this many times a light's size. A car turning in at an angle shows them closer
+    /// (30/11 18:00: 1.7x; it was 2x until then, and that arrival was missed).
+    static let pairGap = 1.7
+
+    /// A car driving in: one headlight inside the motion (`box`, 10 px margin) moving across the frames: seen in at
+    /// least 10 of them, at most 2x its smallest size, no jump over 15 px between two frames, at least 40 px from its
+    /// first place to its last. Lamps don't move; a light at the lens is not round or jumps. Catches the car whose
+    /// second headlight is hidden once it turns (30/11 18:00: 60 px). Each light is followed on its own (the nearest
+    /// light within 15 px in the next frames, up to 2 frames missed): on 1/12 18:06 the car's two headlights
+    /// entered the box one after the other, and following "the biggest light" jumped from one to the other.
+    static func travelling(_ frames: [RGBAImage], inside b: Rect) -> Bool {
+        var tracks: [(pts: [Blob], missed: Int)] = []
+        for f in frames {
+            let l = lights(f).filter { $0.n >= 60 && $0.cx >= Double(b.x - 10) && $0.cx <= Double(b.x + b.w + 10)
+                && $0.cy >= Double(b.y - 10) && $0.cy <= Double(b.y + b.h + 10) }
+            var used = Set<Int>()
+            for i in tracks.indices {
+                let p = tracks[i].pts.last!, lo = tracks[i].pts.map(\.n).min()!, hi = tracks[i].pts.map(\.n).max()!
+                let near = l.indices.filter { !used.contains($0) && hypot(l[$0].cx - p.cx, l[$0].cy - p.cy) <= 15
+                    && Double(max(hi, l[$0].n)) <= 2 * Double(min(lo, l[$0].n)) }
+                if let j = near.min(by: { hypot(l[$0].cx - p.cx, l[$0].cy - p.cy) < hypot(l[$1].cx - p.cx, l[$1].cy - p.cy) }) {
+                    used.insert(j); tracks[i].pts.append(l[j]); tracks[i].missed = 0
+                } else {
+                    tracks[i].missed += 1
+                }
+            }
+            tracks.removeAll { $0.missed > 2 }
+            for j in l.indices where !used.contains(j) { tracks.append(([l[j]], 0)) }
+            for t in tracks where t.pts.count >= 10 {
+                if hypot(t.pts.last!.cx - t.pts[0].cx, t.pts.last!.cy - t.pts[0].cy) >= 40 { return true }
+            }
+        }
+        return false
+    }
 
     static func pair(_ img: RGBAImage, inside box: Rect? = nil) -> Bool {
         var l = lights(img).filter { $0.n >= minPairLight }
@@ -213,7 +247,7 @@ enum Headlights {
                 let a = l[i], c = l[j]
                 let size = Double(max(a.w, a.h, c.w, c.h))
                 let dx = abs(a.cx - c.cx), dy = abs(a.cy - c.cy)
-                if dx >= 2 * size && dx <= 0.4 * Double(img.width) && dy <= max(4, 0.5 * dx)
+                if dx >= pairGap * size && dx <= 0.4 * Double(img.width) && dy <= max(4, 0.5 * dx)
                     && max(a.n, c.n) <= 4 * min(a.n, c.n) { return true }
             }
         }

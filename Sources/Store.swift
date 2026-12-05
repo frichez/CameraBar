@@ -67,24 +67,16 @@ enum Store {
 
     // MARK: notify.json
 
+    /// Camera names and what alerts (`names`, `alert_on`). The alerts themselves are sent by CommandBridge.
     struct NotifyConfig {
-        var telegramToken: String?, telegramChat: String?
         var names: [String: String], alertOn: Set<String>
-        var telegram: Bool { telegramToken != nil && telegramChat != nil }
     }
 
-    /// nil when Telegram (`telegram_token` + `telegram_chat`) is not set up.
+    /// Defaults (no names, person + vehicle) when notify.json is missing. Never nil.
     static func notifyConfig() -> NotifyConfig? {
-        guard let d = try? Data(contentsOf: notifyFile),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
-        let text = { (k: String) -> String? in
-            if let n = j[k] as? NSNumber { return n.stringValue }  // a chat id may be written as a number
-            return (j[k] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        }
-        let cfg = NotifyConfig(telegramToken: text("telegram_token"), telegramChat: text("telegram_chat"),
-                               names: j["names"] as? [String: String] ?? [:],
-                               alertOn: Set(j["alert_on"] as? [String] ?? ["person", "vehicle"]))
-        return cfg.telegram ? cfg : nil
+        let j = (try? Data(contentsOf: notifyFile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        return NotifyConfig(names: j["names"] as? [String: String] ?? [:],
+                            alertOn: Set(j["alert_on"] as? [String] ?? ["person", "vehicle"]))
     }
 
     // MARK: watch.log and CSV logs
@@ -200,6 +192,9 @@ struct IncidentRow: Identifiable, Hashable {
     var id: String { folder.path }
     let start: String, seconds: Int, cameras: String, recognised: String, alert: Bool, folder: URL
     var video: URL { folder.appendingPathComponent("video.mp4") }
+    /// "2026-11-30/incident_07-18-38_cam4", how other apps name it (Store.incidentID)
+    var incidentID: String { Store.incidentID(folder) }
+    var falseAlarm: Bool { Store.falseAlarms.contains(incidentID) }
     /// A person or vehicle was recognised (or the check failed, which alerts anyway); not just motion.
     var real: Bool { recognised != "nothing recognised" }
 }
@@ -226,64 +221,73 @@ extension ISO8601DateFormatter {
     }()
 }
 
-/// iPhone alert through Telegram: the picture itself goes to the bot chat (sendPhoto) with the text as caption.
-/// (Until 29/11 also through ntfy, with the picture in a Cloudflare Worker.) Throws when it couldn't be sent.
+extension Store {
+    /// An incident's folder under events/ as other apps name it (AppLink): "2026-11-30/incident_07-18-38_cam4".
+    static func incidentID(_ folder: URL) -> String {
+        folder.deletingLastPathComponent().lastPathComponent + "/" + folder.lastPathComponent
+    }
+
+    /// The folder of an incident id; nil when the id isn't one (nothing else under events/ can be reached).
+    static func incidentFolder(_ id: String) -> URL? {
+        guard id.range(of: #"^\d{4}-\d{2}-\d{2}/incident_\d{2}-\d{2}-\d{2}_cam\d$"#, options: .regularExpression) != nil
+        else { return nil }
+        return events.appendingPathComponent(id)
+    }
+
+    /// Incidents marked as a false alarm (Telegram's "False alarm" button, through AppLink): events/false-alarms.csv,
+    /// one row per mark or undo, the last one counts. Kept as examples for tuning the detection.
+    nonisolated(unsafe) private(set) static var falseAlarms: Set<String> = {
+        guard let text = try? String(contentsOf: events.appendingPathComponent("false-alarms.csv"), encoding: .utf8)
+        else { return [] }
+        var set = Set<String>()
+        for line in text.split(separator: "\n").dropFirst() {
+            let f = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            guard f.count >= 3 else { continue }
+            if f[2] == "false alarm" { set.insert(f[1]) } else { set.remove(f[1]) }
+        }
+        return set
+    }()
+
+    /// Marks (or unmarks) an incident as a false alarm. Main thread.
+    static func setFalseAlarm(_ id: String, _ on: Bool, row: IncidentRow?, why: String) {
+        if on { falseAlarms.insert(id) } else { falseAlarms.remove(id) }
+        csvRow("false-alarms.csv", header: ["time", "incident", "mark", "recognised", "by"],
+               [DateFormatter.isoSeconds.string(from: Date()), id, on ? "false alarm" : "undone", row?.recognised ?? "", why])
+        log("incident \(id) (\(row?.recognised ?? "?")) \(on ? "marked as a false alarm" : "no longer a false alarm") (\(why))")
+    }
+}
+
+/// iPhone alert: CameraBar asks CommandBridge (`do CommandBridge alert`, AppLink), which sends the picture to the
+/// Telegram chat. The picture goes as a temporary file (camerabar-alert-*.jpg) that CommandBridge deletes.
+/// Throws when it wasn't sent (CommandBridge not running, Telegram refused): the next trigger tries again.
+/// (Until 29/11 CameraBar called Telegram itself, and before that also ntfy.)
 enum Notifier {
-    /// Returns "" (kept for the caller: failures of a second channel while one worked).
+    /// Returns "" (kept for the caller).
     @discardableResult
-    static func send(_ cfg: Store.NotifyConfig, cam: Int, time: Date, jpeg: Data, found: Set<String>?) throws -> String {
+    static func send(_ cfg: Store.NotifyConfig, cam: Int, time: Date, jpeg: Data, found: Set<String>?,
+                     incident: String) throws -> String {
         let name = cfg.names["\(cam)"] ?? "Camera \(cam)"
         let what = [("person", "Person"), ("vehicle", "Vehicle")]
             .filter { found?.contains($0.0) ?? false }.map(\.1).joined(separator: " + ")
         let title = "\(what.isEmpty ? "Motion" : what): \(name)"
         let text = "\(name) at \(DateFormatter.hms.string(from: time))"
-        if let e = telegram(cfg, title: title, text: text, jpeg: jpeg,
-                            filename: "cam\(cam)_\(DateFormatter.fileTime.string(from: time)).jpg") {
-            throw NSError(domain: "notify", code: 1, userInfo: [NSLocalizedDescriptionKey: "Telegram: \(e)"])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("camerabar-alert-\(UUID().uuidString).jpg")
+        try jpeg.write(to: file)
+        nonisolated(unsafe) let args: [String: Any] = [
+            "file": file.path, "title": title, "text": text, "camera": cam, "incident": incident,
+            "filename": "cam\(cam)_\(DateFormatter.fileTime.string(from: time)).jpg"]
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var error: String?
+        Task { @MainActor in  // called on the events queue: wait for CommandBridge's answer here
+            error = await AppLink.perform("CommandBridge", "alert", args, timeout: 45).error
+            done.signal()
+        }
+        done.wait()
+        if let error {
+            try? FileManager.default.removeItem(at: file)
+            let why = error == "not running" ? "CommandBridge is not running" : "CommandBridge: \(error)"
+            throw NSError(domain: "notify", code: 1, userInfo: [NSLocalizedDescriptionKey: why])
         }
         return ""
-    }
-
-    /// Telegram bot: the photo in the chat, title in bold. nil on success.
-    private static func telegram(_ cfg: Store.NotifyConfig, title: String, text: String, jpeg: Data,
-                                 filename: String) -> String? {
-        guard let token = cfg.telegramToken, let chat = cfg.telegramChat,
-              let url = URL(string: "https://api.telegram.org/bot\(token)/sendPhoto") else { return "not set up" }
-        let boundary = "camerabar-\(UUID().uuidString)"
-        var body = Data()
-        func field(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".data(using: .utf8)!)
-        }
-        let esc = { (s: String) in s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;") }
-        field("chat_id", chat)
-        field("caption", "<b>\(esc(title))</b>\n\(esc(text))")
-        field("parse_mode", "HTML")
-        body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
-        body.append(jpeg)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        var req = URLRequest(url: url, timeoutInterval: 30)
-        req.httpMethod = "POST"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
-        // never log the URL: it holds the bot token
-        return sync(req, describe: { data in
-            (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["description"] as? String })
-    }
-
-    /// nil on success, else the error text (`describe` can turn an error reply into a readable reason).
-    private static func sync(_ req: URLRequest, describe: ((Data) -> String?)? = nil) -> String? {
-        let done = DispatchSemaphore(value: 0)
-        var err: String?
-        URLSession.shared.dataTask(with: req) { data, resp, e in
-            if let e { err = (e as? URLError).map { "network error \($0.code.rawValue)" } ?? "network error" }
-            else if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
-                err = "HTTP \(h.statusCode)" + (data.flatMap { describe?($0) }.map { " \($0)" } ?? "")
-            }
-            done.signal()
-        }.resume()
-        done.wait()
-        return err
     }
 }

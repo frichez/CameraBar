@@ -77,6 +77,8 @@ final class CameraModel: ObservableObject {
     @Published var alertsOn = Store.alertsOn
     @Published var pauseWhenHome = Store.pauseWhenHome
     @Published var recent: [IncidentRow] = Store.recentIncidents(5000)
+    /// "video" requests for incidents still being filmed: answered when they end (CameraAPI.swift)
+    var videoWaiters: [(id: String, since: Date, reply: @MainActor (AppLink.Response) -> Void)] = []
     @Published var showAll = false  // incidents list: real only unless the "Show all" box is ticked
     let alertsSetUp = Store.notifyConfig() != nil
     let zones = Zones.load(Store.zonesFile)  // ignore zones per camera, drawn on the live picture
@@ -98,7 +100,14 @@ final class CameraModel: ObservableObject {
             if let cg = s.frame?.cgImage { self.image = NSImage(cgImage: cg, size: NSSize(width: 720, height: 576)) }
             self.applyLampAuto()
         }
-        watcher.onIncidentFinished = { [weak self] in self?.recent = Store.recentIncidents(5000) }
+        watcher.onIncidentFinished = { [weak self] in
+            self?.recent = Store.recentIncidents(5000)
+            self?.answerVideoWaiters()
+        }
+        watcher.onAutoResume = { [weak self] cams in
+            for c in cams { self?.paused[c] = nil }
+            self?.applyLampAuto()
+        }
         watcher.start()
         startAppLink()  // the API for the other apps (CameraAPI.swift)
         startLamp()
@@ -200,7 +209,7 @@ final class CameraModel: ObservableObject {
         pauseWhenHome = on
         Store.pauseWhenHome = on
         Store.log("pause while someone is home: \(on ? "on" : "off")")
-        DispatchQueue.global().async { [watcher] in watcher.checkPresence() }
+        watcher.checkPresence()
     }
 
     /// "Home: Alex", "Nobody home" or why it's unknown.
@@ -398,7 +407,7 @@ struct CameraPanel: View {
                     HStack {
                         Text(when(row.start)).monospacedDigit()
                         Text(camName(row.cameras))
-                        Text(row.recognised).foregroundStyle(.secondary).lineLimit(1)
+                        Text(row.recognised + (row.falseAlarm ? " · false alarm" : "")).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Text("\(row.seconds / 60):\(String(format: "%02d", row.seconds % 60))").monospacedDigit()
                             .foregroundStyle(.secondary)
