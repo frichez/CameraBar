@@ -28,9 +28,9 @@ any Pinnacle software or driver to install.
 After that, open `build/CameraBar.app`. CameraBar doesn't start by itself at login. Quit it with **Quit** in its
 panel. A running incident is finished properly first.
 
-While CameraBar runs, the Mac doesn't go to sleep on its own. If the camera picture drops out or freezes, it
-reconnects by itself. If the picture is still gone after 2 minutes, the Echo says so through CommandBridge, and
-says again when it is back.
+CameraBar doesn't keep the Mac awake: it sleeps when idle, as macOS is set, and the cameras are watched only while
+it is awake. If the camera picture drops out or freezes, it reconnects by itself. If the picture is still gone after
+2 minutes, the Echo says so through CommandBridge, and says again when it is back.
 
 ## The panel
 

@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import IOKit.pwr_mgt
 
 /// Live state for the menu bar UI.
 struct WatchSnapshot {
@@ -46,7 +45,6 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     private let busyLock = NSLock()
     private var pipelineBusy = false
     private var stopping = false
-    private var sleepAssertion: IOPMAssertionID = 0
 
     // pipeline-queue state
     private var detectors: [Int: TileDetector] = [:]
@@ -120,9 +118,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
                 "cam\($0) (since \(DateFormatter.make("dd/MM HH:mm").string(from: paused[$0]!)))" }.joined(separator: ", "))
         }
         if !zones.isEmpty { Store.log("ignore zones: " + zones.keys.sorted().map { "cam\($0): \(zones[$0]!.count)" }.joined(separator: ", ")) }
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                    "CameraBar is watching the cameras" as CFString, &sleepAssertion)
+        // No keep-awake: the Mac sleeps when idle, as macOS is set, and the
+        // cameras are watched only while it is awake (your choice, 2026-12-07).
         Store.log("pause while someone is home: " + (Store.pauseWhenHome
             ? "on (cameras \(Store.homePauseCameras.sorted()), from PresenceBar)" : "off"))
         startedAt = Date()
@@ -253,7 +250,6 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             closeAllIncidents()
         }
         worker.sync {}
-        if sleepAssertion != 0 { IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0 }
         snapshot.running = false
         publish()
         Store.log("stopped (\(cuts) view switches seen)")
