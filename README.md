@@ -175,6 +175,89 @@ tools/record.sh out.mp4 60   # record 60 seconds (without a number: until Ctrl-C
 
 If one of these is still holding the Dazzle, CameraBar's panel offers to stop it.
 
+## API (AppLink)
+
+CameraBar's public API, for the other apps on this Mac. It runs over AppLink (`Sources/AppLink.swift`), which uses
+distributed notifications: no port, no server, nothing reachable from the network. The handlers are in
+`Sources/CameraAPI.swift`; the protocol is described in
+[CommandBridge's README](https://github.com/frichez/CommandBridge#applink). From a shell, CommandBridge can call it:
+`CommandBridge get CameraBar`, `CommandBridge do CameraBar pause`.
+
+CameraBar reads PresenceBar (`get PresenceBar` and its `change` event) to pause the living-room camera while someone
+is home, and sends its phone alerts through CommandBridge (`do CommandBridge alert`). Everything else here is
+answers and events.
+
+### Reading: `get CameraBar`
+
+```json
+{
+  "api": 1,
+  "cameras": [1, 2, 3, 4],
+  "names": {"1": "Living room", "2": "Garden", "3": "Terrace", "4": "Driveway"},
+  "camera_status": {"1": "held, someone is home", "2": "watching", "3": "paused since 22:10", "4": "watching"},
+  "paused": {"3": "2026-12-04T22:10:05"},
+  "home_hold": [1],
+  "motion_now": [4],
+  "problem": null,
+  "no_picture": false,
+  "no_dazzle": false,
+  "alerts_on": true,
+  "lamp": {"on": true, "auto": true, "problem": null},
+  "incidents_today": [
+    {"id": "2026-12-05/incident_08-57-12_cam4", "start": "2026-12-05T08:57:12", "seconds": 74, "camera": 4,
+     "recognised": ["person"], "real": true, "alert_sent": true, "false_alarm": false}
+  ]
+}
+```
+
+- `camera_status` is what the panel shows: `watching`, `motion`, `starting` / `learning` / `relearning` (learning
+  the background, after a start or a view change), `no picture`, `paused since HH:MM`, or `held, someone is home`
+  (paused by [While you're home](#while-youre-home)). `paused` lists the pauses made by hand
+  or by `pause`, with their time; `home_hold` the cameras held while someone is home.
+- `motion_now`: the cameras with an incident going on. Wait for it to be empty before restarting CameraBar.
+- `problem` is a short English text while the picture is missing or reconnecting ("Picture frozen - reconnecting"),
+  else `null`. `no_picture`: the CS74Q is off (black picture). `no_dazzle`: the Dazzle isn't plugged in.
+- `lamp` is there only when a lamp is set up. `on` is `null` while the bulb can't be found, with `problem` saying why.
+- `incidents_today`: oldest first. `real` is true when a person or vehicle was recognised; `recognised` can also hold
+  labels such as `"vehicle (headlights)"`. An incident's `id` is its folder under `events/`; the alerts sent through
+  CommandBridge carry it too.
+
+### Actions: `do CameraBar <action> {args}`
+
+| Action | Args | Answer |
+|---|---|---|
+| `pause` | `{"cameras": [1, 2]}`, or none for all | The state, as `get`. Stops motion detection on those cameras until `resume`. |
+| `resume` | `{"cameras": [1, 2]}`, or none for all paused | The state, as `get`. |
+| `photo` | `{"camera": 2}`, or none for all 4 | `{"file", "caption"}`: the live picture as a temporary JPEG (one camera at twice the size). The caller deletes the file. |
+| `video` | `{"incident": id}`, or none for the latest with a person or vehicle; `"wait": true` | `{"file", "caption", "seconds"}`: a copy of the incident's video as a temporary `camerabar-video-*.mp4`. The caller deletes the file. |
+| `false_alarm` | `{"incident": id, "false": true, "why": "Telegram"}` | `{"incident", "false_alarm"}`. Marks the incident as a false alarm (`"false": false` undoes it). |
+| `lamp` | `{"on": true, "why": "Telegram"}`, or none to read it | `{"on", "auto"}`. Switches or reads the Wi-Fi lamp. |
+
+- `video` while the incident is still being filmed: the answer is `{"still_filming": true}`. With `"wait": true` the
+  answer comes when the incident ends (up to 20 minutes: give the call a long timeout).
+- `false_alarm` adds a row to `events/false-alarms.csv` (time, incident, mark or undone, recognised, by); the last
+  row of an incident counts. The incident and its video are kept, as an example for tuning the detection.
+- An unknown camera number is ignored. A failure comes back as an AppLink error with a short English reason
+  (`no such incident`, `no lamp set up`, …).
+
+### Events
+
+Sent to whoever listens (`AppLink.onEvent(from: "CameraBar")`), only on a change, never at launch.
+
+| Event | Body | When |
+|---|---|---|
+| `incident` | `{"camera": 4, "found": ["person"], "time": "2026-12-05T08:57:12", "alerts_on": true}` | Once per incident, when a person or vehicle is first recognised. `found` holds only what alerts (`alert_on` in `notify/notify.json`). `alerts_on` is the panel's **iPhone alerts** switch. |
+| `picture` | `{"ok": false, "why": "frozen", "seconds": 120}` | No live picture for 2 minutes. `why`: `"frozen"` (frozen or lost video, Dazzle error) or `"no_picture"` (the CS74Q off). Then `{"ok": true}` once it is back. |
+
+About `picture`:
+- "Live" means a frame differs from the one before. The automatic reconnect doesn't reset that time, so a Dazzle
+  that freezes again after each reconnect still counts.
+- Nothing is sent for an unplugged Dazzle (the laptop taken away), and the 2 minutes start again after the Mac
+  sleeps.
+
+CommandBridge uses all of this for the Echo ("Alexa, quoi de neuf caméras", "Personne détectée dans l'allée") and the
+Telegram commands and alert buttons. All the voice and chat handling is in CommandBridge.
+
 ## Files
 
 | Where | What | In git |
@@ -188,6 +271,5 @@ If one of these is still holding the Dazzle, CameraBar's panel offers to stop it
 
 ## More
 
-- [docs/TECHNICAL.md](docs/TECHNICAL.md): how it works inside (driver, detection rules and their tests, code,
-  and the API other apps use).
+- [docs/TECHNICAL.md](docs/TECHNICAL.md): how it works inside (driver, detection rules and their tests, and code).
 - [windows/HANDOVER-windows.md](windows/HANDOVER-windows.md): the first version on Windows and the CS74Q's menu.

@@ -1,6 +1,6 @@
 # CameraBar: technical notes
 
-How CameraBar works inside: hardware, detection rules with their measurements, files, code and API. For using
+How CameraBar works inside: hardware, detection rules with their measurements, files and code. For using
 it, see the [README](../README.md).
 
 Watching an **ELRO CS74Q** quad CCTV processor (4 cameras) on the Mac through a **Pinnacle Dazzle DVC100**
@@ -220,37 +220,8 @@ Testing: `open build/CameraBar.app --args -testEventCamera 4` forces one event o
 
 ## API (AppLink)
 
-Other apps on this Mac use CameraBar through AppLink (`Sources/AppLink.swift`, `Sources/CameraAPI.swift`):
-distributed notifications, no port and no server. The protocol is described in CommandBridge's README
-(`~/Projects/CommandBridge`).
-
-- `get CameraBar`: cameras with their names and live status, paused ones (since when), ones held while someone
-  is home, motion now, problems, whether iPhone alerts are on, the lamp (on, auto, problem), and today's incidents
-  (id, start, seconds, camera, recognised, real, alert_sent, false_alarm). An incident's `id` is its folder under
-  `events/`, `2026-11-30/incident_07-18-38_cam4`; the alerts sent through CommandBridge carry it too (`incident`).
-- `do CameraBar pause` / `resume`, with `{"cameras": [1, 2]}` or for all cameras.
-- `do CameraBar photo`, optionally `{"camera": 2}`: the live picture saved as a temporary JPEG,
-  `{"file", "caption"}`; the caller deletes the file.
-- `do CameraBar video`, optionally `{"incident": id}`: a copy of that incident's video (the latest with a person or
-  vehicle without it) as a temporary `camerabar-video-*.mp4`, `{"file", "caption", "seconds"}`; the caller deletes
-  the file. While the incident is still being filmed the answer is `{"still_filming": true}`; with `"wait": true`
-  it comes when the incident ends (up to 20 min: give the call a long timeout).
-- `do CameraBar false_alarm {"incident": id}` (`"false": false` to undo): marks the incident as a false alarm. It
-  is a row in `events/false-alarms.csv` (time, incident, mark or undone, recognised, by), the last row of an
-  incident counts; the log says it too, and the panel's list shows "· false alarm". The incident stays as it was
-  (kept, with its video), as an example for tuning the detection. Telegram's **False alarm** button calls it.
-- `do CameraBar lamp`, optionally `{"on": true, "why": "Telegram"}`: reads or switches the lamp, `{"on", "auto"}`.
-- event `incident` `{"camera", "found", "time", "alerts_on"}`: once per incident, when a person or vehicle
-  is first recognised.
-- event `picture` `{"ok": false, "why": "frozen" | "no_picture", "seconds"}`: no live picture for 2 minutes, then
-  `{"ok": true}` once it is back. "Live" means a frame differs from the one before. This time isn't reset by the
-  watchdog's reconnect, so a Dazzle that freezes again after each reconnect still counts. `no_picture` means the
-  CS74Q has been off (black) for 2 minutes. Nothing is sent for an unplugged Dazzle (the laptop taken away), and
-  the count starts again after the Mac sleeps. Checked by the frozen-picture timer, every 5 s.
-
-CommandBridge uses these for "Alexa, quoi de neuf caméras", "caméras en pause" / "reprise", and to say
-"Personne détectée dans l'allée" (only while iPhone alerts are on), and for the Telegram commands. All the voice
-and chat handling is in CommandBridge.
+The API other apps use (`Sources/CameraAPI.swift`) is described in the README:
+[API (AppLink)](../README.md#api-applink).
 
 ## Notes
 
