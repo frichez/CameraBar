@@ -17,7 +17,8 @@ any Pinnacle software or driver to install.
   `Models/`. Without it CameraBar still works, but it mistakes more things for people.
 - **For phone alerts:** CommandBridge running on the same Mac, with its Telegram bot set up (see
   [Phone alerts](#phone-alerts)).
-- Optional: [PresenceBar](https://github.com/frichez/PresenceBar) (pause indoors while someone is home).
+- Optional: [PresenceBar](https://github.com/frichez/PresenceBar) and [CommandBridge](https://github.com/frichez/CommandBridge)
+  (pause indoors while someone is home).
 
 ## Start and stop
 
@@ -131,14 +132,15 @@ Only your own chat is answered.
 
 ## While you're home
 
-With **Pause while someone is home** on (the default), CameraBar uses PresenceBar to know whether anyone's phone
-is on the home Wi-Fi. PresenceBar tells CameraBar as soon as someone comes or leaves, so CameraBar doesn't keep
-asking. While someone is home, the **living-room camera (1)** is paused. The outdoor cameras
+With **Pause while someone is home** on (the default), CameraBar knows whether anyone's phone is on the
+home Wi-Fi: PresenceBar sees it and tells CommandBridge, which tells CameraBar as soon as someone comes or leaves.
+CameraBar doesn't talk to PresenceBar itself. While someone is home, the **living-room camera (1)** is paused. The outdoor cameras
 keep watching.
 
 - When the last person leaves, the living-room camera watches again even if it was paused by hand (for example
   by **Pause all** the evening before). A pause made while nobody is home holds until you resume it.
-- If PresenceBar isn't running or can't tell, all cameras are watched.
+- If PresenceBar or CommandBridge isn't running, or PresenceBar can't tell, all cameras are watched (after a minute,
+  so that a restart doesn't count).
 - PresenceBar checks the Wi-Fi every 5 minutes, so watching resumes up to 5 minutes after the last person leaves.
 - Someone arriving is usually filmed before their phone joins the Wi-Fi.
 
@@ -182,9 +184,9 @@ CameraBar's public API, for the other apps on this Mac. It runs over AppLink (`S
 distributed notifications: no port, no server, nothing reachable from the network. The handlers are in
 `Sources/CameraAPI.swift`; the protocol is described in
 [CommandBridge's README](https://github.com/frichez/CommandBridge#applink). From a shell, CommandBridge can call it:
-`CommandBridge get CameraBar`, `CommandBridge do CameraBar pause`.
+`CommandBridge get CameraBar`, `CommandBridge telegram pause 1`.
 
-CameraBar reads PresenceBar (`get PresenceBar` and its `change` event) to pause the living-room camera while someone
+CameraBar listens to CommandBridge's `home` event to pause the living-room camera while someone
 is home, and sends its phone alerts through CommandBridge (`do CommandBridge alert`). Everything else here is
 answers and events.
 

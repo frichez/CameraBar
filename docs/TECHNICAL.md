@@ -205,11 +205,11 @@ ntfy, with the picture in a Cloudflare Worker (on iOS some ntfy alerts never sho
   CommandBridge (`do CommandBridge alert`). Camera names and `alert_on` in `notify/notify.json`. Switches (paused cameras, alerts on/off) are kept in
   `~/.config/home-cameras/settings.json`.
 - **Home pause** (`Presence.swift`): while someone is home according to
-  [PresenceBar](https://github.com/frichez/PresenceBar) (`get PresenceBar` through AppLink, read when PresenceBar's
-  `change` event says someone came or left, at the start, when PresenceBar starts or quits, and once more when the
-  last reading is 25 min old, since PresenceBar sends nothing when it can't read the router; no polling), motion
-  detection is paused on camera 1 (indoors; `"home_pause_cameras"` in `settings.json` for others). When PresenceBar
-  can't tell, the cameras are watched.
+  [PresenceBar](https://github.com/frichez/PresenceBar), motion detection is paused on camera 1 (indoors;
+  `"home_pause_cameras"` in `settings.json` for others). PresenceBar -> CommandBridge -> CameraBar: CommandBridge's
+  `home` event (`WhoIsHome.swift` there) says who is home at the start, at each change and at least every 25 min;
+  CameraBar asks nobody. Unknown, so the cameras are watched, when the event says so, when CommandBridge has not been
+  running for a minute, or after 30 min without an event.
 - **Lamp** (`Lamp.swift`): a Wi-Fi bulb from the Smart Life app (Tuya), switched on the home network with Tuya's
   local protocol 3.3 (TCP 6668, AES-128-ECB, CRC32; address found from its UDP 6667 broadcast), no cloud. The
   panel's lamp button switches it; **Auto** keeps it on while camera 1 is watching (nobody home, not paused) and

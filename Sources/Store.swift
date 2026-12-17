@@ -40,7 +40,7 @@ enum Store {
     }
 
 
-    /// Pause motion detection while someone is home (PresenceBar), on the cameras in `homePauseCameras`.
+    /// Pause motion detection while someone is home (Presence.swift), on the cameras in `homePauseCameras`.
     static var pauseWhenHome: Bool {
         get { settings()["pause_when_home"] as? Bool ?? true }
         set { saveSettings(["pause_when_home": newValue]) }

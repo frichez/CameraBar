@@ -11,7 +11,7 @@ struct WatchSnapshot {
     var running = false
     var problem: String?
     var activeIncidents: Set<Int> = []
-    var home: [String]?               // who is home (PresenceBar); nil = unknown
+    var home: [String]?               // who is home (PresenceBar, through CommandBridge); nil = unknown
     var presenceProblem: String?      // why it's unknown
     var homeHold: Set<Int> = []       // cameras paused because someone is home
     var noPicture = false             // the CS74Q is off (only black frames): nothing to watch
@@ -65,8 +65,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     private var homeHold: Set<Int> = []          // paused while someone is home (on top of the manual pauses)
     private var homeSince = Date()
     private var presenceKnown: Bool?
-    private var someoneHome: Bool?  // PresenceBar's last answer (nil: not known yet)
-    private var presenceTimer: DispatchSourceTimer?  // the next read of PresenceBar (presenceQueue)
+    private var someoneHome: Bool?  // the last known answer (nil: not known yet)
+    private var presenceTimer: DispatchSourceTimer?  // no news from CommandBridge (pipeline)
     /// Frozen picture: on 3/12 the Dazzle kept giving the same frame (or none) from about 13:50 to 19:26 without any
     /// USB error, so nothing was watched and an arrival was missed. A live analogue picture always has some noise, so
     /// two identical frames in a row mean it's stuck. `lastFresh` is when the last new frame came (a black frame,
@@ -81,9 +81,9 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     /// reconnect still counts as lost). An unplugged Dazzle is not lost: that is the laptop taken away.
     static let lostAfter: TimeInterval = 120
     private var lastLive = Date(), lastTick = Date(), noPictureSince: Date?, pictureLost = false
-    private let presenceQueue = DispatchQueue(label: "presence", qos: .utility)
-    private var presenceObservers: [NSObjectProtocol] = []
-    @MainActor private var presenceChangeSoon = false  // one log line per batch of PresenceBar changes
+    private var bridgeObserver: NSKeyValueObservation?  // CommandBridge quitting
+    @MainActor private var bridgeRunning = false
+    private var lastPresence: (reading: Presence.Reading?, reason: String?) = (nil, nil)  // pipeline
     private var snapshot = WatchSnapshot()
     /// testing: `open CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s
     private let testCam = UserDefaults.standard.integer(forKey: "testEventCamera")
@@ -125,7 +125,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         // No keep-awake: the Mac sleeps when idle, as macOS is set, and the
         // cameras are watched only while it is awake (your choice, 2026-12-07).
         Store.log("pause while someone is home: " + (Store.pauseWhenHome
-            ? "on (cameras \(Store.homePauseCameras.sorted()), from PresenceBar)" : "off"))
+            ? "on (cameras \(Store.homePauseCameras.sorted()), from CommandBridge)" : "off"))
         startedAt = Date()
         connect(attempt: 0)
         let st = DispatchSource.makeTimerSource(queue: .global())
@@ -133,29 +133,24 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         st.setEventHandler { [weak self] in self?.checkFrozen() }
         st.resume()
         stallTimer = st
-        // Who is home: no polling. PresenceBar sends an AppLink event "change" when someone comes or goes; CameraBar
-        // then reads its state (also at the start, when PresenceBar starts or quits, and once more when the last
-        // reading gets too old, see readPresence).
-        let t = DispatchSource.makeTimerSource(queue: presenceQueue)
-        t.schedule(deadline: .now(), repeating: .never)
-        t.setEventHandler { [weak self] in self?.readPresence() }
+        // Who is home: CameraBar asks nobody, CommandBridge sends it (the AppLink event "home", Presence.swift) at
+        // the start, at each change and at least every 25 minutes. The timer is for when it doesn't.
+        let t = DispatchSource.makeTimerSource(queue: pipeline)
+        t.schedule(deadline: .now() + 60, repeating: .never)
+        t.setEventHandler { [weak self] in self?.presenceMissing() }
         t.resume()
         presenceTimer = t
         DispatchQueue.main.async { [weak self] in
-            AppLink.onEvent(from: "PresenceBar") { [weak self] _, type, _ in
-                guard type == "change", let self else { return }
-                if !presenceChangeSoon { presenceChangeSoon = true; Store.log("PresenceBar: someone came or left, reading who is home") }
-                checkPresence(after: 1)  // the changes of one check come together
+            AppLink.onEvent(from: "CommandBridge") { [weak self] _, type, body in
+                guard type == "home" else { return }
+                let (reading, reason) = Presence.parse(body)
+                self?.pipeline.async { self?.heardPresence(reading, reason) }
             }
-            let ws = NSWorkspace.shared.notificationCenter
-            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-                self?.presenceObservers.append(ws.addObserver(forName: name, object: nil, queue: nil) { [weak self] n in
-                    let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                    guard app?.localizedName == "PresenceBar" else { return }
-                    Store.log("PresenceBar \(name == NSWorkspace.didLaunchApplicationNotification ? "started" : "quit")")
-                    // started: its first check of the router takes a few seconds
-                    self?.checkPresence(after: name == NSWorkspace.didLaunchApplicationNotification ? 30 : 1)
-                })
+            if !AppLink.isRunning("CommandBridge") { self?.pipeline.async { self?.presenceMissing() } }
+            // NSWorkspace's quit notification is never sent for menu bar apps (LSUIElement): the list is observed instead
+            self?.bridgeRunning = AppLink.isRunning("CommandBridge")
+            self?.bridgeObserver = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.bridgeMayHaveQuit() }
             }
         }
         worker.async { [self] in  // motion-only incidents are kept a day (also after each incident)
@@ -165,29 +160,48 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
     }
 
-    // MARK: presence (PresenceBar)
+    // MARK: presence (PresenceBar, through CommandBridge)
 
-    /// Reads who is home from PresenceBar `after` seconds (replacing any read already planned).
-    func checkPresence(after seconds: TimeInterval = 0) {
-        presenceQueue.async { [self] in presenceTimer?.schedule(deadline: .now() + seconds, repeating: .never) }
+    /// On the pipeline, at each "home" event.
+    private func heardPresence(_ reading: Presence.Reading?, _ reason: String?) {
+        guard !stopping else { return }
+        presenceTimer?.schedule(deadline: .now() + Presence.maxSilence, repeating: .never)
+        lastPresence = (reading, reason)
+        applyPresence(reading, reason)
     }
 
-    /// On presenceQueue. Plans the next read for when this one gets too old to be trusted (Presence.maxAge): PresenceBar
-    /// sends nothing when it can no longer read the router or is paused. While it can't tell, every 5 minutes (its own
-    /// check); while it isn't running, none (its start is noticed).
-    private func readPresence() {
-        let (reading, reason) = Presence.read()
-        DispatchQueue.main.async { self.presenceChangeSoon = false }
-        let next: TimeInterval? = reading.map { max(60, Presence.maxAge + 5 - Date().timeIntervalSince($0.checkedAt)) }
-            ?? (reason == "PresenceBar not running" ? nil : 300)
-        presenceTimer?.schedule(deadline: next.map { .now() + $0 } ?? .distantFuture, repeating: .never)
-        pipeline.async { [self] in applyPresence(reading, reason) }
+    @MainActor private func bridgeMayHaveQuit() {
+        let now = AppLink.isRunning("CommandBridge")
+        defer { bridgeRunning = now }
+        guard bridgeRunning, !now else { return }
+        // maybe only restarting: it sends who is home a few seconds after its start
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            guard let self, !AppLink.isRunning("CommandBridge") else { return }
+            self.pipeline.async { self.presenceMissing() }
+        }
+    }
+
+    /// On the pipeline: nothing from CommandBridge for too long, or it isn't running.
+    private func presenceMissing() {
+        guard !stopping else { return }
+        DispatchQueue.main.async { [self] in
+            let reason = AppLink.isRunning("CommandBridge") ? "nothing from CommandBridge" : "CommandBridge not running"
+            pipeline.async { [self] in
+                lastPresence = (nil, reason)
+                applyPresence(nil, reason)
+            }
+        }
+    }
+
+    /// The "Pause while someone is home" switch was changed: apply what is known.
+    func reapplyPresence() {
+        pipeline.async { [self] in applyPresence(lastPresence.reading, lastPresence.reason) }
     }
 
     private func applyPresence(_ reading: Presence.Reading?, _ reason: String?) {
         if (reading != nil) != presenceKnown {
             if let reason { Store.log("who is home: unknown (\(reason)) - watching as if nobody were home") }
-            else if presenceKnown == false { Store.log("who is home: PresenceBar answers again") }
+            else if presenceKnown == false { Store.log("who is home: known again") }
             presenceKnown = reading != nil
         }
         // the house just emptied: a camera that pauses while someone is home must watch now, even if it was paused by
@@ -244,8 +258,8 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         stallTimer = nil
         presenceTimer?.cancel()
         presenceTimer = nil
-        presenceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        presenceObservers = []
+        bridgeObserver?.invalidate()
+        bridgeObserver = nil
         capture?.stop()
         capture = nil
         pipeline.sync {

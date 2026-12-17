@@ -188,7 +188,7 @@ final class CameraModel: ObservableObject {
 
     /// Auto: the lamp follows camera 1's watching state, switched only when that state changes (so a click by hand
     /// holds until the next change). At start-up it only notes the state: a restart leaves the lamp as it is.
-    /// Ticking Auto (`now`) applies it at once. Waits for the first presence check, else it would flash on.
+    /// Ticking Auto (`now`) applies it at once. Waits for the first news of who is home, else it would flash on.
     func applyLampAuto(now: Bool = false) {
         guard lamp != nil, lampAuto else { return }
         if pauseWhenHome && snapshot.home == nil && snapshot.presenceProblem == nil { return }  // still checking
@@ -209,7 +209,7 @@ final class CameraModel: ObservableObject {
         pauseWhenHome = on
         Store.pauseWhenHome = on
         Store.log("pause while someone is home: \(on ? "on" : "off")")
-        watcher.checkPresence()
+        watcher.reapplyPresence()
     }
 
     /// "Home: Alex", "Nobody home" or why it's unknown.
@@ -358,7 +358,7 @@ struct CameraPanel: View {
                 HStack(spacing: 6) {
                     Toggle("Pause while someone is home",
                            isOn: Binding(get: { model.pauseWhenHome }, set: { model.setPauseWhenHome($0) }))
-                        .help("Uses PresenceBar (the family's iPhones on the Wi-Fi). When it can't tell, the cameras are watched.")
+                        .help("From PresenceBar (the family's iPhones on the Wi-Fi), through CommandBridge. When it can't tell, the cameras are watched.")
                     Spacer()
                     Text(model.presenceText).font(.caption)
                         .foregroundStyle(model.snapshot.home == nil ? Color.orange : Color.secondary).lineLimit(1)
