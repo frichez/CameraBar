@@ -235,6 +235,53 @@ enum Headlights {
         return false
     }
 
+    /// A car driving slowly, live (Watcher.lightCheck): `travelling` only sees the 1.6 s of each trigger, and a car
+    /// pulling out moves its headlight 16-20 px a second, so it missed every slow one (9/12 07:32, 07:49, 8/12 20:04:
+    /// about 30 px at the triggers, the car's big moves between them). This follows every light of an incident's
+    /// frames, all of them, for as long as it lasts, with the same steps as `travelling` (round, 60 px and more, the
+    /// nearest light within 15 px, at most 2x its smallest size, up to 2 frames missed). Lights inside the camera's
+    /// ignore zones are left out: there, cars on the road pass by (8/12 17:27, 21:34, 9/12 06:55: 36-62 px). A light
+    /// seen in 10 frames and more that went 40 px from where it started, in a nearly straight line (at least 0.9 of
+    /// its path: a lamp or a glare that shakes moves back and forth) is a car. On the 94 driveway incidents of
+    /// 27/11-9/12: all the night cars recognised before, plus the 3 missed, and none of the 5 marked false alarms.
+    /// Not thread-safe: one per incident, used on one queue.
+    final class Follower {
+        static let minMove = 40.0, minStraight = 0.9, minFrames = 10
+        private let zones: [[CGPoint]]
+        private var tracks: [(pts: [Blob], path: Double, missed: Int)] = []
+        init(zones: [[CGPoint]]) { self.zones = zones }
+
+        /// The next frame of the camera; the light's place (a box around it) once one has driven far enough.
+        func add(_ img: RGBAImage) -> Rect? {
+            let l = lights(img).filter { $0.n >= 60 && !Zones.contains(zones, CGPoint(x: $0.cx, y: $0.cy)) }
+            var used = Set<Int>()
+            for i in tracks.indices {
+                let p = tracks[i].pts.last!, lo = tracks[i].pts.map(\.n).min()!, hi = tracks[i].pts.map(\.n).max()!
+                let near = l.indices.filter { !used.contains($0) && hypot(l[$0].cx - p.cx, l[$0].cy - p.cy) <= 15
+                    && Double(max(hi, l[$0].n)) <= 2 * Double(min(lo, l[$0].n)) }
+                if let j = near.min(by: { hypot(l[$0].cx - p.cx, l[$0].cy - p.cy) < hypot(l[$1].cx - p.cx, l[$1].cy - p.cy) }) {
+                    used.insert(j)
+                    tracks[i].path += hypot(l[j].cx - p.cx, l[j].cy - p.cy)
+                    tracks[i].pts.append(l[j]); tracks[i].missed = 0
+                } else {
+                    tracks[i].missed += 1
+                }
+            }
+            tracks.removeAll { $0.missed > 2 }
+            for j in l.indices where !used.contains(j) { tracks.append(([l[j]], 0, 0)) }
+            for t in tracks where t.pts.count >= Self.minFrames {
+                let a = t.pts[0], b = t.pts.last!, net = hypot(b.cx - a.cx, b.cy - a.cy)
+                if net >= Self.minMove && t.path > 0 && net / t.path >= Self.minStraight {
+                    let m = 20
+                    let x0 = max(0, b.minX - m), y0 = max(0, b.minY - m)
+                    let x1 = min(img.width, b.maxX + 1 + m), y1 = min(img.height, b.maxY + 1 + m)
+                    return Rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0)
+                }
+            }
+            return nil
+        }
+    }
+
     static func pair(_ img: RGBAImage, inside box: Rect? = nil) -> Bool {
         var l = lights(img).filter { $0.n >= minPairLight }
         if let b = box {

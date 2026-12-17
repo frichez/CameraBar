@@ -143,6 +143,18 @@ headlights entered the box one after the other (about 120 then 260 pixels), and 
 broke the size rule; the pair itself showed in only 1 frame. Replayed on the 47 driveway videos then on disk, the
 new version matches the same 7 videos as before (all car arrivals), the 18:06 one at its first trigger.
 
+**Slow cars, followed live.** A car pulling out slowly was missed (9/12 07:32 and 07:49, 8/12 20:04: "nothing
+recognised"). Its headlight moved only 16-20 px a second, so about 30 px in the 1.6 s of a trigger, and the triggers
+fell on its slow moments: its big moves came between them. Lowering the 40 px wouldn't do: cars on the road light
+the top-right corner and move 36-62 px (8/12 17:27, 21:34, 9/12 06:55), and a marked false alarm (30/11 07:18) 64 px.
+So the driveway camera now also follows its lights live (`Watcher.lightCheck`, `Headlights.Follower`): every frame of
+an incident in the dark, on its own queue, for as long as the incident lasts, with the same steps as above, leaving
+out the lights inside the ignore zone (the road). A light seen in 10 frames and more that went 40 px from where it
+started, in a nearly straight line (net move at least 0.9 of its path), starts an event at once, counted as a
+vehicle ("headlight driving" then "vehicle (headlights live)" in the log). Replayed on the 94 driveway videos of
+27/11-9/12: all the night cars recognised before (6-38 s into the incident), the 3 missed ones, and none of the 5
+marked false alarms nor the cars on the road.
+
 **Walking in the dark: tried and removed.** The outdoor cameras' infrared doesn't work, so before dawn the
 driveway is almost black (mean grey 11). On 1/12 07:33 two people walked from the door to the street and changed
 only 30-100 pixels a frame, where an event needs about 1,000: no event at all. A tracker of faint changes (every

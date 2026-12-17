@@ -74,7 +74,8 @@ For each incident CameraBar keeps:
   enlarged parts of the picture, for someone small or washed out in bright light. Something that only looks like
   a person elsewhere in the picture (an armchair, a coat) doesn't count.
 - **Vehicles:** by day, a car where the motion is, also a car driving in between two motions (not the parked
-  one). At night, only on the driveway camera, a pair of headlights, or one headlight driving in.
+  one). At night, only on the driveway camera, a pair of headlights, or one headlight driving in or out, even
+  slowly (followed for the whole incident, outside the road's ignore zone).
 - **Not counted:** the car already parked in the driveway; cars passing on the street; insects, spiders or water
   drops on the lens at night; lamps switching on or off; birds, leaves, shadows and light changes. Pets aren't
   looked for.

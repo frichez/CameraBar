@@ -91,6 +91,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     /// Live YOLO check (see liveCheck): the detector once loaded, whether a check is running, and the cameras where
     /// it saw a person (with the motion box), to start an event at once.
     private var liveYolo: Yolo?, liveBusy = Set<Int>(), liveForce: [Int: (box: Rect, found: String)] = [:]
+    // live headlight check (lightCheck): its own queue and line-noise filter, frames waiting on it
+    private let lightsQueue = DispatchQueue(label: "lights", qos: .userInitiated)
+    private let lightsFilter = LineNoiseFilter()
+    private var lightsPending = 0
     private let liveQueue = DispatchQueue(label: "yolo-live", qos: .userInitiated)
 
     // worker-queue state
@@ -432,6 +436,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
                 if let box { boxes.append(box.offset(r.x, r.y)) }
                 if hit { incidents[cam]?.lastMotion = Date() }
                 if let inc = incidents[cam], let box { liveCheck(cam, inc, frame.crop(r), box: box) }
+                if let inc = incidents[cam] { lightCheck(cam, inc, frame.crop(r)) }
                 let live = liveForce.removeValue(forKey: cam), liveBox = live?.box
                 if (hit && Date().timeIntervalSince(lastEvent[cam] ?? .distantPast) > cooldown) || liveBox != nil {
                     lastEvent[cam] = Date()
@@ -440,7 +445,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
                                    incident: inc)
                     ev.liveFound = live?.found
                     active.append(ev)
-                    Store.log("[\(DateFormatter.hms.string(from: ev.time))] \(live.map { "\($0.found) seen live" } ?? "motion") on cam\(cam)")
+                    Store.log("[\(DateFormatter.hms.string(from: ev.time))] \(live.map { inc.liveByLights ? "headlight driving" : "\($0.found) seen live" } ?? "motion") on cam\(cam)")
                 }
             }
         }
@@ -510,8 +515,28 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
     }
 
+    /// Live headlight check, every frame of an incident on the driveway, in the dark: a car pulling out or coming in
+    /// slowly, whose headlight moves too little in the 1.6 s of each trigger (Headlights.Follower). It starts an
+    /// event at once, counted as a vehicle. Frames are skipped while 5 wait (the follower allows 2 missed).
+    private func lightCheck(_ cam: Int, _ inc: Incident, _ img: RGBAImage) {
+        guard let follower = inc.follower, inc.liveFound == nil, !inc.alerted, lightsPending < 5 else { return }
+        lightsPending += 1
+        lightsQueue.async { [self] in
+            let g = img.gray()
+            let dark = !g.isEmpty && g.reduce(0, +) / Float(g.count) < Headlights.darkMean
+            let hit = dark ? follower.add(lightsFilter.apply(img)) : nil
+            pipeline.async { [self] in
+                lightsPending -= 1
+                guard let hit, incidents[cam] === inc, inc.liveFound == nil else { return }
+                inc.liveFound = "vehicle"; inc.liveByLights = true
+                liveForce[cam] = (hit, "vehicle")
+            }
+        }
+    }
+
     private func startIncident(_ cam: Int, _ r: Rect) -> Incident {
         let inc = Incident(cam: cam, region: r)
+        if Self.vehicleCameras.contains(cam) { inc.follower = Headlights.Follower(zones: zones[cam] ?? []) }
         inc.before = ring.first?.crop(r)  // 0.6 s before the motion (the live vehicle check)
         inc.writer?.appendYUYV(prerollRing, region: r)
         incidents[cam] = inc
@@ -659,7 +684,7 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         let seen = found == nil ? "check failed" : (found!.isEmpty ? "nothing recognised"
             : found!.sorted().map { $0 == "person" && byShape ? "person (shape)"
                 : $0 == "person" && byLive ? "person (YOLO live)"
-                : $0 == "vehicle" && byLiveCar ? "vehicle (YOLO live)"
+                : $0 == "vehicle" && byLiveCar ? (ev.incident.liveByLights ? "vehicle (headlights live)" : "vehicle (YOLO live)")
                 : $0 == "person" && byYolo ? "person (YOLO)"
                 : $0 == "vehicle" && byLights ? "vehicle (lights)" : $0 }.joined(separator: " + "))
 
@@ -792,6 +817,8 @@ final class Incident {
     var yoloHits = 0, yoloStrong = 0  // frames of this incident where YOLO saw a person at 0.3 / 0.6 (Watcher)
     var liveHits = 0, liveVehicleHits = 0  // live YOLO checks with a person / an arriving car (pipeline queue)
     var liveFound: String?  // what the live check found ("person", "vehicle")
+    var liveByLights = false  // that vehicle came from the live headlight check (Watcher.lightCheck)
+    var follower: Headlights.Follower?  // the driveway's live headlight check (lights queue only)
     var before: RGBAImage?  // the camera's picture just before the incident (live vehicle check)
     var announced = false  // "incident" AppLink event already sent
     var firstStem: String?, relevantStem: String?, sentStem: String?  // which trigger's pictures to keep

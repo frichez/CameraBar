@@ -79,6 +79,19 @@ enum Zones {
         return out
     }
 
+    /// True when `p` (tile pixels) is inside one of the polygons (even-odd rule, as keepMask).
+    static func contains(_ polys: [[CGPoint]], _ p: CGPoint) -> Bool {
+        polys.contains { poly in
+            var inside = false, j = poly.count - 1
+            for i in 0..<poly.count {
+                if (poly[i].y > p.y) != (poly[j].y > p.y),
+                   p.x <= (poly[j].x - poly[i].x) * (p.y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x { inside.toggle() }
+                j = i
+            }
+            return inside
+        }
+    }
+
     /// 1 outside every polygon, 0 inside (even-odd rule), polygons scaled by `scale`.
     static func keepMask(_ polys: [[CGPoint]], width w: Int, height h: Int, scale: CGFloat) -> [UInt8] {
         var m = [UInt8](repeating: 1, count: w * h)
