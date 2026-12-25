@@ -38,8 +38,13 @@ final class DazzleCapture {
     private var handle: OpaquePointer?
     private var transfers: [UnsafeMutablePointer<libusb_transfer>] = []
     private var busy: [Bool] = []
-    private var stopRequested = false
-    private var thread: Thread?
+    private let stopLock = NSLock()
+    private var stopFlag = false
+    private var stopRequested: Bool {
+        get { stopLock.lock(); defer { stopLock.unlock() }; return stopFlag }
+        set { stopLock.lock(); stopFlag = newValue; stopLock.unlock() }
+    }
+    private let looping = DispatchGroup()  // entered while the capture thread runs
     private var pktSize = 0
 
     // frame assembly (capture thread only)
@@ -196,18 +201,17 @@ final class DazzleCapture {
         }
         guard busy.contains(true) else { closeAll(); throw CaptureError.setup("isochronous transfers refused") }
 
-        let t = Thread { [weak self] in self?.eventLoop() }
+        looping.enter()
+        let t = Thread { [self] in eventLoop(); looping.leave() }
         t.name = "Dazzle USB"
         t.qualityOfService = .userInteractive
-        thread = t
         t.start()
     }
 
     /// Stops capture and releases the device (safe to call more than once).
     func stop() {
         stopRequested = true
-        while let t = thread, t.isExecuting { usleep(10_000) }
-        thread = nil
+        looping.wait()
     }
 
     private func eventLoop() {
@@ -253,6 +257,7 @@ final class DazzleCapture {
     private static let isoDescOffset = MemoryLayout<libusb_transfer>.offset(of: \.num_iso_packets)! + 4
 
     fileprivate func completed(_ x: UnsafeMutablePointer<libusb_transfer>) {
+        guard transfers.contains(x) else { return }  // a late one from an earlier connection (one shared context)
         let idx = Int(bitPattern: x.pointee.user_data) - 1
         let status = x.pointee.status
         if status == LIBUSB_TRANSFER_COMPLETED {

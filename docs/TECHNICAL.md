@@ -220,12 +220,17 @@ ntfy, with the picture in a Cloudflare Worker (on iOS some ntfy alerts never sho
 - **Telegram commands** (`/photo`, `/lamp`, `/pause 1`, …) are in
   [CommandBridge](../../CommandBridge/README.md), through this API: `do CameraBar photo {"camera": 2}` saves the live
   picture as a temporary JPEG and returns its path; `do CameraBar lamp {"on": true}` switches the lamp.
-- The Mac is kept from idle-sleeping while CameraBar runs; the stream reconnects by itself, after a USB error and
+- The Mac sleeps when idle, as macOS is set; the stream reconnects by itself, after a USB error and
   also when the picture freezes. On 3/12 the Dazzle kept giving the same frame (or none) from about 13:50 to 19:26
   with no USB error, so nothing moved and an arrival was missed. A live analogue picture always has some noise, so
   every frame is compared with the one before (a sample of 1 byte in 61); after 15 s without a new one
   (`Watcher.frozenAfter`, checked every 5 s) CameraBar logs "picture frozen" and reconnects. Black frames (CS74Q
-  off) count as new: they have their own check. `pkill` / SIGTERM
+  off) count as new: they have their own check.
+  Everything about the Dazzle runs on one queue (`usb`), one connection at a time, and the panel's state is changed
+  only under a lock (`Watcher.update`). Before, a sleep of the Mac could report "stream ended" and "frozen" at once
+  and start two series of reconnections side by side; CameraBar crashed on 21/12 and 25/12 that way. Checked with a
+  Thread Sanitizer build forcing both at once: races in the old code, none in the new one.
+- `pkill` / SIGTERM
   quits like the Quit button, so a running incident is finished (video closed, row written).
 
 Testing: `open build/CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s.

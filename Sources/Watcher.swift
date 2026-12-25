@@ -41,10 +41,17 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
     private let pipeline = DispatchQueue(label: "pipeline", qos: .userInitiated)
     private let worker = DispatchQueue(label: "events", qos: .utility)
-    private var capture: DazzleCapture?
+    /// Everything about the Dazzle (connect, retry, frozen, stop) happens on this queue, one step at a time. Until
+    /// 25/12 a sleep of the Mac could start several series of reconnections side by side ("stream ended" and "frozen"
+    /// at the same second), with several threads opening the Dazzle and changing the snapshot: the app crashed.
+    private let usb = DispatchQueue(label: "usb", qos: .userInitiated)
+    private var capture: DazzleCapture?  // usb queue; nil = a connection is being tried
     private let busyLock = NSLock()
     private var pipelineBusy = false
-    private var stopping = false
+    private var stopping: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return isStopping }
+        set { stateLock.lock(); isStopping = newValue; stateLock.unlock() }
+    }
 
     // pipeline-queue state
     private var detectors: [Int: TileDetector] = [:]
@@ -84,7 +91,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
     private var bridgeObserver: NSKeyValueObservation?  // CommandBridge quitting
     @MainActor private var bridgeRunning = false
     private var lastPresence: (reading: Presence.Reading?, reason: String?) = (nil, nil)  // pipeline
-    private var snapshot = WatchSnapshot()
+    /// Read and changed from several queues, so only through `snapshot` (a copy) and `update`.
+    private let stateLock = NSLock()
+    private var state = WatchSnapshot(), isStopping = false
+    private var snapshot: WatchSnapshot { stateLock.lock(); defer { stateLock.unlock() }; return state }
     /// testing: `open CameraBar.app --args -testEventCamera 4` forces one event on camera 4 after 5 s
     private let testCam = UserDefaults.standard.integer(forKey: "testEventCamera")
     private var forced = false, startedAt = Date()
@@ -127,10 +137,13 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         Store.log("pause while someone is home: " + (Store.pauseWhenHome
             ? "on (cameras \(Store.homePauseCameras.sorted()), from CommandBridge)" : "off"))
         startedAt = Date()
-        connect(attempt: 0)
-        let st = DispatchSource.makeTimerSource(queue: .global())
+        usb.async { self.connect(attempt: 0) }
+        let st = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "watchdog", qos: .utility))
         st.schedule(deadline: .now() + 5, repeating: 5)
-        st.setEventHandler { [weak self] in self?.checkFrozen() }
+        st.setEventHandler { [weak self] in
+            self?.checkPictureLost()
+            self?.usb.async { self?.checkFrozen() }
+        }
         st.resume()
         stallTimer = st
         // Who is home: CameraBar asks nobody, CommandBridge sends it (the AppLink event "home", Presence.swift) at
@@ -245,10 +258,11 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             }
             homeHold = want
         }
-        snapshot.home = reading?.home
-        snapshot.presenceProblem = reason
-        snapshot.homeHold = homeHold
-        publish()
+        update {
+            $0.home = reading?.home
+            $0.presenceProblem = reason
+            $0.homeHold = homeHold
+        }
     }
 
     func stop() {
@@ -260,56 +274,57 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         presenceTimer = nil
         bridgeObserver?.invalidate()
         bridgeObserver = nil
-        capture?.stop()
-        capture = nil
+        let closed = DispatchSemaphore(value: 0)
+        usb.async { [self] in capture?.stop(); capture = nil; closed.signal() }
+        _ = closed.wait(timeout: .now() + 5)  // a USB call may hang: quit anyway
         pipeline.sync {
             for ev in active { let e = ev; worker.async { self.processEvent(e) } }
             active.removeAll()
             closeAllIncidents()
         }
         worker.sync {}
-        snapshot.running = false
-        publish()
+        update { $0.running = false }
         Store.log("stopped (\(cuts) view switches seen)")
     }
 
+    /// On the usb queue.
     private func connect(attempt: Int) {
         guard !stopping else { return }
         let c = DazzleCapture()
         c.onFrame = { [weak self] buf in self?.received(buf) }
-        c.onStop = { [weak self] reason in
-            guard let self, !self.stopping else { return }
-            Store.log("video stream ended (\(reason): Mac asleep, Dazzle unplugged or used by another program?) - reconnecting")
-            self.pipeline.async { self.closeAllIncidents(); self.prerollRing.removeAll() }
-            self.snapshot.running = false
-            self.snapshot.problem = "Video stream lost - reconnecting"
-            self.publish()
-            self.retry(attempt: 1)
+        c.onStop = { [weak self, weak c] reason in
+            self?.usb.async {
+                // not the current one: already being replaced (checkFrozen), don't start a second series
+                guard let self, let c, self.capture === c, !self.stopping else { return }
+                self.capture = nil
+                Store.log("video stream ended (\(reason): Mac asleep, Dazzle unplugged or used by another program?) - reconnecting")
+                self.pipeline.async { self.closeAllIncidents(); self.prerollRing.removeAll() }
+                self.update { $0.running = false; $0.problem = "Video stream lost - reconnecting" }
+                self.retry(attempt: 1)
+            }
         }
         do {
             freshLock.lock(); lastFresh = Date(); prevSample = []; freshLock.unlock()
             try c.start()
             capture = c
-            snapshot.noDazzle = false
             if attempt > 0 { Store.log("video stream back after \(attempt) attempt(s)") }
-            snapshot.running = true
-            snapshot.problem = c.signalLocked ? nil : Self.noPictureText
             pipeline.async { [self] in
                 detectors.removeAll(); ring.removeAll(); votes.removeAll(); prevThumb = nil; mode = nil
             }
-            publish()
+            update { $0.noDazzle = false; $0.running = true; $0.problem = c.signalLocked ? nil : Self.noPictureText }
         } catch {
-            snapshot.running = false
-            snapshot.problem = "\(error)"
-            if case DazzleCapture.CaptureError.notFound = error { snapshot.noDazzle = true }
-            publish()
+            update {
+                $0.running = false
+                $0.problem = "\(error)"
+                if case DazzleCapture.CaptureError.notFound = error { $0.noDazzle = true }
+            }
             if attempt == 0 { Store.log("cannot open the Dazzle: \(error) - retrying") }
             retry(attempt: attempt + 1)
         }
     }
 
     private func retry(attempt: Int) {
-        DispatchQueue.global().asyncAfter(deadline: .now() + (attempt < 12 ? 5 : 30)) { [weak self] in
+        usb.asyncAfter(deadline: .now() + (attempt < 12 ? 5 : 30)) { [weak self] in
             self?.connect(attempt: attempt)
         }
     }
@@ -339,25 +354,22 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
 
     // MARK: pipeline
 
-    /// Every 5 s: no new frame for `frozenAfter` seconds = the picture is stuck: reconnect the Dazzle.
+    /// Every 5 s, on the usb queue: no new frame for `frozenAfter` seconds = the picture is stuck: reconnect the Dazzle.
     private func checkFrozen() {
-        checkPictureLost()
         freshLock.lock(); let since = Date().timeIntervalSince(lastFresh); freshLock.unlock()
         guard since >= Self.frozenAfter, !stopping, let c = capture else { return }
         Store.log("picture frozen for \(Int(since)) s (no new frame from the Dazzle, no error) - reconnecting")
         capture = nil
         c.stop()
         pipeline.async { self.closeAllIncidents(); self.prerollRing.removeAll() }
-        snapshot.running = false
-        snapshot.problem = "Picture frozen - reconnecting"
-        publish()
+        update { $0.running = false; $0.problem = "Picture frozen - reconnecting" }
         connect(attempt: 1)
     }
 
     /// Every 5 s, from the watchdog timer: sends the "picture" event when the picture has been gone for `lostAfter`
     /// seconds, and when it is back after that.
     private func checkPictureLost() {
-        let now = Date()
+        let now = Date(), snapshot = self.snapshot, stopping = self.stopping
         freshLock.lock()
         // The Mac slept (the timer missed its ticks) or the Dazzle is unplugged: start counting afresh.
         if now.timeIntervalSince(lastTick) > 30 || snapshot.noDazzle || stopping { lastLive = now }
@@ -484,12 +496,13 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         }
 
         if frameCount % 5 == 0 {  // the menu bar's live picture, 5 times a second
-            snapshot.frame = frame
-            snapshot.boxes = boxes
-            snapshot.status = status
-            snapshot.quad = mode ?? true
-            snapshot.activeIncidents = Set(incidents.keys)
-            publish()
+            update {
+                $0.frame = frame
+                $0.boxes = boxes
+                $0.status = status
+                $0.quad = mode ?? true
+                $0.activeIncidents = Set(incidents.keys)
+            }
         }
     }
 
@@ -568,10 +581,11 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             closeAllIncidents()
             active.removeAll(); ring.removeAll(); prerollRing.removeAll()
             detectors.removeAll(); votes.removeAll(); prevThumb = nil; mode = nil
-            snapshot.noPicture = true
-            snapshot.problem = Self.noPictureText
-            snapshot.frame = nil; snapshot.boxes = []; snapshot.activeIncidents = []
-            publish()
+            update {
+                $0.noPicture = true
+                $0.problem = Self.noPictureText
+                $0.frame = nil; $0.boxes = []; $0.activeIncidents = []
+            }
             return true
         }
         if blackFrames > 0 && pictureOff == true { return true }  // still off: the first frame with a picture brings it back
@@ -579,9 +593,10 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
             if pictureOff == true { Store.log("picture back (CS74Q on) - watching again") }
             pictureOff = false
             settle = Self.settleFrames
-            snapshot.noPicture = false
-            if snapshot.problem == Self.noPictureText { snapshot.problem = nil }
-            publish()
+            update {
+                $0.noPicture = false
+                if $0.problem == Self.noPictureText { $0.problem = nil }
+            }
         }
         return false
     }
@@ -591,9 +606,13 @@ final class Watcher: @unchecked Sendable {  // its state lives on its own queues
         incidents.removeAll()
     }
 
-    private func publish() {
-        let s = snapshot
-        DispatchQueue.main.async { self.onSnapshot?(s) }
+    /// Changes the snapshot and shows it. From any queue.
+    private func update(_ change: (inout WatchSnapshot) -> Void) {
+        stateLock.lock()
+        change(&state)
+        let s = state
+        DispatchQueue.main.async { self.onSnapshot?(s) }  // inside the lock: shown in the order of the changes
+        stateLock.unlock()
     }
 
     // MARK: worker: events and incidents
